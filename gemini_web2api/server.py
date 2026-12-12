@@ -178,8 +178,9 @@ class GeminiHandler(BaseHTTPRequestHandler):
         if req is None:
             self.send_json({"error": {"message": "invalid JSON"}}, 400)
             return
+        effort = req.get("reasoning_effort") or (req.get("reasoning") or {}).get("effort")
         model_name, model_id, think_mode, err, extra_fields = resolve_model(
-            req.get("model", CONFIG["default_model"]))
+            req.get("model", CONFIG["default_model"]), reasoning_effort=effort)
         if err:
             self.send_json({"error": {"message": err}}, 400)
             return
@@ -268,8 +269,9 @@ class GeminiHandler(BaseHTTPRequestHandler):
         if req is None:
             self.send_json({"error": {"message": "invalid JSON"}}, 400)
             return
+        effort = req.get("reasoning_effort") or (req.get("reasoning") or {}).get("effort")
         model_name, model_id, think_mode, err, extra_fields = resolve_model(
-            req.get("model", CONFIG["default_model"]))
+            req.get("model", CONFIG["default_model"]), reasoning_effort=effort)
         if err:
             self.send_json({"error": {"message": err}}, 400)
             return

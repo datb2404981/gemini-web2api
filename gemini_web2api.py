@@ -28,6 +28,7 @@ import ssl
 import sys
 import uuid
 import re
+import threading
 import os
 import hashlib
 import argparse
@@ -71,6 +72,18 @@ CONFIG = dict(DEFAULT_CONFIG)
 #   1=FAST, 2=THINKING, 3=PRO, 4=AUTO, 5=FAST_DYNAMIC_THINKING, 6=FLASH_LITE
 
 MODELS = {
+    "gemini-4-hydrogen": {
+        "mode": 3, "think": 4,
+        "desc": "Alias for Pro mode (requires Pro cookie)",
+    },
+    "gemini-4-hydrogen-thinking": {
+        "mode": 2, "think": 0,
+        "desc": "Alias for Thinking mode",
+    },
+    "gemini-4-neon": {
+        "mode": 1, "think": 4,
+        "desc": "Alias for Fast mode",
+    },
     "gemini-3.7-flash": {
         "mode": 1, "think": 4,
         "desc": "Latest all-around model (Gemini 3.7 Flash)",
@@ -752,11 +765,19 @@ class GeminiHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         return self.rfile.read(length) if length else b""
 
-    def _resolve_model(self, model_name):
+    EFFORT_TO_THINK = {
+        "none": 4, "off": 4, "minimal": 4,
+        "low": 3, "medium": 2, "high": 1,
+        "xhigh": 0, "extra_high": 0, "extra": 0, "max": 0,
+    }
+
+    def _resolve_model(self, model_name, reasoning_effort=None):
         think_override = None
         if "@think=" in model_name:
             model_name, think_str = model_name.rsplit("@think=", 1)
             think_override = int(think_str)
+        elif isinstance(reasoning_effort, str):
+            think_override = self.EFFORT_TO_THINK.get(reasoning_effort.strip().lower())
         cfg = MODELS.get(model_name)
         if not cfg:
             return None, None, None, f"Unknown model: {model_name}"
@@ -772,8 +793,9 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
     def handle_chat(self, body: bytes):
         req = json.loads(body)
+        effort = req.get("reasoning_effort") or (req.get("reasoning") or {}).get("effort")
         model_name, model_id, think_mode, err = self._resolve_model(
-            req.get("model", CONFIG["default_model"]))
+            req.get("model", CONFIG["default_model"]), reasoning_effort=effort)
         if err:
             self.send_json({"error": {"message": err}}, 400)
             return
@@ -856,8 +878,9 @@ class GeminiHandler(BaseHTTPRequestHandler):
     def handle_responses(self, body: bytes):
         """OpenAI Responses API for Codex CLI compatibility."""
         req = json.loads(body)
+        effort = req.get("reasoning_effort") or (req.get("reasoning") or {}).get("effort")
         model_name, model_id, think_mode, err = self._resolve_model(
-            req.get("model", CONFIG["default_model"]))
+            req.get("model", CONFIG["default_model"]), reasoning_effort=effort)
         if err:
             self.send_json({"error": {"message": err}}, 400)
             return
@@ -1053,12 +1076,33 @@ def load_config(path: str):
         log(f"Config loaded: {path}")
 
 
+def _get_launchd_socket(name: str = "Listeners"):
+    """Return a listening socket passed by macOS launchd, or None."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes, socket
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        fds = ctypes.POINTER(ctypes.c_int)()
+        cnt = ctypes.c_size_t()
+        if libc.launch_activate_socket(name.encode(), ctypes.byref(fds), ctypes.byref(cnt)) != 0 or cnt.value == 0:
+            return None
+        fd = fds[0]
+        libc.free(fds)
+        sock = socket.fromfd(fd, socket.AF_INET, socket.SOCK_STREAM)
+        os.close(fd)
+        return sock
+    except Exception:
+        return None
+
+
 def main():
     parser = argparse.ArgumentParser(description="Gemini Web to OpenAI API")
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--config", type=str, default=None)
     parser.add_argument("--cookie-file", type=str, default=None, help="Path to cookie file")
     parser.add_argument("--proxy", type=str, default=None, help="HTTP proxy, e.g. http://127.0.0.1:7890")
+    parser.add_argument("--idle-timeout", type=int, default=0, help="Auto-exit after N idle seconds (0=disabled)")
     parser.add_argument("--version", action="version", version=f"gemini-web2api {__version__}")
     args = parser.parse_args()
 
@@ -1081,12 +1125,47 @@ def main():
     if new_bl:
         CONFIG["gemini_bl"] = new_bl
 
+    idle_lock = threading.Lock()
+    state = {"last_activity": time.monotonic(), "active": 0}
+
     class ThreadedServer(ThreadingMixIn, HTTPServer):
         daemon_threads = True
         allow_reuse_address = True
 
+        def process_request_thread(self, request, client_address):
+            with idle_lock:
+                state["active"] += 1
+                state["last_activity"] = time.monotonic()
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                with idle_lock:
+                    state["active"] -= 1
+                    state["last_activity"] = time.monotonic()
+
     port = CONFIG["port"]
-    server = ThreadedServer((CONFIG["host"], port), GeminiHandler)
+    launchd_sock = _get_launchd_socket("Listeners")
+    if launchd_sock is not None:
+        server = ThreadedServer((CONFIG["host"], port), GeminiHandler, bind_and_activate=False)
+        server.socket = launchd_sock
+        server.server_address = launchd_sock.getsockname()
+    else:
+        server = ThreadedServer((CONFIG["host"], port), GeminiHandler)
+
+    if args.idle_timeout > 0:
+        def _idle_watchdog():
+            while True:
+                time.sleep(min(15, max(1, args.idle_timeout // 4)))
+                with idle_lock:
+                    idle_for = time.monotonic() - state["last_activity"]
+                    busy = state["active"] > 0
+                if not busy and idle_for >= args.idle_timeout:
+                    log(f"Idle for {int(idle_for)}s, shutting down.")
+                    server.shutdown()
+                    break
+
+        threading.Thread(target=_idle_watchdog, daemon=True).start()
+
     print(f"gemini-web2api v{__version__}")
     print(f"  Listening: http://0.0.0.0:{port}")
     print(f"  Base URL:  http://localhost:{port}/v1")

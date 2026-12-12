@@ -4,6 +4,18 @@
 #   1=FAST, 2=THINKING, 3=PRO, 4=AUTO, 5=FAST_DYNAMIC_THINKING, 6=FLASH_LITE
 
 MODELS = {
+    "gemini-4-hydrogen": {
+        "mode": 3, "think": 4,
+        "desc": "Alias for Pro mode (requires Pro cookie)",
+    },
+    "gemini-4-hydrogen-thinking": {
+        "mode": 2, "think": 0,
+        "desc": "Alias for Thinking mode",
+    },
+    "gemini-4-neon": {
+        "mode": 1, "think": 4,
+        "desc": "Alias for Fast mode",
+    },
     "gemini-3.7-flash": {
         "mode": 1, "think": 4,
         "desc": "Latest all-around model (Gemini 3.7 Flash)",
@@ -43,7 +55,21 @@ MODELS = {
 }
 
 
-def resolve_model(model_name: str, default: str = "gemini-3.6-flash"):
+EFFORT_TO_THINK = {
+    "none": 4,
+    "off": 4,
+    "minimal": 4,
+    "low": 3,
+    "medium": 2,
+    "high": 1,
+    "xhigh": 0,
+    "extra_high": 0,
+    "extra": 0,
+    "max": 0,
+}
+
+
+def resolve_model(model_name: str, default: str = "gemini-3.6-flash", reasoning_effort: str = None):
     """Resolve model name to (name, mode_id, think_mode, error, extra_fields).
 
     Unknown model names fall back to default rather than erroring,
@@ -56,6 +82,8 @@ def resolve_model(model_name: str, default: str = "gemini-3.6-flash"):
             think_override = int(think_str)
         except ValueError:
             return None, None, None, f"Invalid think level: {think_str}", None
+    elif isinstance(reasoning_effort, str):
+        think_override = EFFORT_TO_THINK.get(reasoning_effort.strip().lower())
     cfg = MODELS.get(model_name)
     if not cfg:
         from .gemini import log
