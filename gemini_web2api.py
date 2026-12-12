@@ -478,7 +478,7 @@ def extract_response_text(raw: str) -> str:
 
 # ─── OpenAI Format Helpers ───────────────────────────────────────────────────
 
-PROMPT_MAX_BYTES = 60000
+PROMPT_MAX_BYTES = 180000
 
 
 def decode_data_url(url: str):
@@ -543,10 +543,10 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
                 "parameters": fn.get("parameters", tool.get("parameters", {})),
             })
         if tool_defs:
-            tools_json = json.dumps(tool_defs, indent=2)
+            tools_json = json.dumps(tool_defs, separators=(",", ":"))
             if len(tools_json) > PROMPT_MAX_BYTES // 2:
                 slim_defs = [{"name": t["name"], "description": t["description"]} for t in tool_defs]
-                tools_json = json.dumps(slim_defs, indent=2)
+                tools_json = json.dumps(slim_defs, separators=(",", ":"))
                 log(f"Tools block too large ({len(tool_defs)} tools), stripped parameters")
             parts.append(
                 "[System instruction]: You have access to tools. "
