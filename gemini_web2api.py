@@ -237,7 +237,7 @@ def gemini_stream_generate(prompt: str, model_id: int, think_mode: int, file_ref
     """Send prompt to Gemini StreamGenerate with retry."""
     inner = [None] * 80
     if file_refs:
-        refs = [[None, None, ref] for ref in file_refs]
+        refs = [[[ref, 1], "image.png"] for ref in file_refs]
         inner[0] = [prompt, 0, None, refs, None, None, 0]
     else:
         inner[0] = [prompt, 0, None, None, None, None, 0]
@@ -328,7 +328,7 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
     """Send prompt and yield incremental text deltas using httpx streaming."""
     inner = [None] * 80
     if file_refs:
-        refs = [[None, None, ref] for ref in file_refs]
+        refs = [[[ref, 1], "image.png"] for ref in file_refs]
         inner[0] = [prompt, 0, None, refs, None, None, 0]
     else:
         inner[0] = [prompt, 0, None, None, None, None, 0]
@@ -397,7 +397,7 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
                     buf += chunk
                     if "BardErrorInfo" in buf:
                         import re as _re
-                        m = _re.search(r'BardErrorInfo\s*\[(\d+)\]', buf)
+                        m = _re.search(r'BardErrorInfo"?,?\s*\[(\d+)', buf)
                         if m:
                             raise RuntimeError(f"Gemini upstream rejected request: BardErrorInfo [{m.group(1)}]")
                     while "\n" in buf:
@@ -446,7 +446,7 @@ def clean_gemini_text(text: str, strip: bool = True) -> str:
 def extract_response_text(raw: str) -> str:
     """Parse StreamGenerate response to extract final text."""
     import re as _re
-    bard_err = _re.search(r'BardErrorInfo\s*\[(\d+)\]', raw)
+    bard_err = _re.search(r'BardErrorInfo"?,?\s*\[(\d+)', raw)
     if bard_err:
         raise RuntimeError(f"Gemini upstream rejected request: BardErrorInfo [{bard_err.group(1)}]")
     texts = []
