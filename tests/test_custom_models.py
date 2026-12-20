@@ -281,6 +281,35 @@ class CustomModelAndEffortTests(unittest.TestCase):
             ("Read", {"file_path": "a.py"}),
         )
 
+    def test_anthropic_tool_reference_and_prose_aliasing(self):
+        msgs, tools = _GW.anthropic_to_openai({
+            "tools": [
+                {
+                    "name": "mcp__gdrive__gsheets_read",
+                    "description": "Read sheet",
+                    "input_schema": {"type": "object", "properties": {"spreadsheetId": {"type": "string"}}},
+                }
+            ],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "ts_1",
+                            "content": [{"type": "tool_reference", "tool_name": "mcp__gdrive__gsheets_read"}],
+                        }
+                    ],
+                },
+                {"role": "user", "content": "Dùng gdrive và gsheets_read để đọc sheet"},
+            ],
+        })
+        prompt, _ = _GW.messages_to_prompt(msgs, tools)
+        self.assertIn("Loaded tool: mcp_tool_0", prompt)
+        self.assertNotIn("gdrive", prompt.lower())
+        self.assertNotIn("gsheets", prompt.lower())
+        self.assertNotIn("spreadsheetid", prompt.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

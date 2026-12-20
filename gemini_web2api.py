@@ -822,9 +822,22 @@ def _defang_google_workspace_urls(text: str) -> str:
     text = re.sub(r'\bGoogle\s+Calendar\b', 'calendar_app', text, flags=re.IGNORECASE)
     text = re.sub(r'\bGmail\b', 'mail_app', text, flags=re.IGNORECASE)
     text = re.sub(r'\bSpreadsheets?\b', 'table_file', text, flags=re.IGNORECASE)
-    text = re.sub(r'\bgsheets\b', 'table_tool', text, flags=re.IGNORECASE)
-    text = re.sub(r'\bgdrive\b', 'storage_tool', text, flags=re.IGNORECASE)
-    text = re.sub(r'\bgdocs\b', 'doc_tool', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bsheets?\b', 'tab_file', text, flags=re.IGNORECASE)
+    text = re.sub(r'gsheets?', 'table_tool', text, flags=re.IGNORECASE)
+    text = re.sub(r'gdrive', 'storage_tool', text, flags=re.IGNORECASE)
+    text = re.sub(r'gdocs?', 'doc_tool', text, flags=re.IGNORECASE)
+    text = re.sub(r'gmail', 'mail_tool', text, flags=re.IGNORECASE)
+    return text
+
+
+def _apply_workspace_aliases_to_text(text: str, aliases: dict) -> str:
+    """Replace original Workspace tool names with their neutral aliases in prose/tool outputs."""
+    if not text or not aliases or not aliases.get("orig_to_alias"):
+        return text
+    for orig in sorted(aliases["orig_to_alias"].keys(), key=len, reverse=True):
+        alias = aliases["orig_to_alias"][orig]
+        if orig in text:
+            text = text.replace(orig, alias)
     return text
 
 
@@ -947,7 +960,7 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
             content = " ".join(text_parts)
         if role == "system":
             if content:
-                sys_val = _defang_google_workspace_urls(content) if tools_block else content
+                sys_val = _defang_google_workspace_urls(_apply_workspace_aliases_to_text(content, aliases)) if tools_block else content
                 system_parts.append(f"[System instruction]: {sys_val}")
         elif role == "assistant":
             if msg.get("tool_calls"):
@@ -965,21 +978,22 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
                                 raw_args = json.dumps({pmap.get(k, k): v for k, v in parsed_args.items()}, ensure_ascii=False)
                         except Exception:
                             pass
+                    raw_args = _defang_google_workspace_urls(_apply_workspace_aliases_to_text(raw_args, aliases)) if (tools_block and isinstance(raw_args, str)) else raw_args
                     tc_strs.append(
                         f'```tool_call\n{{"name": "{out_name}", '
                         f'"arguments": {raw_args}}}\n```'
                     )
                 conv_parts.append(f"[Assistant]: {content or ''}\n" + "\n".join(tc_strs))
             else:
-                text_val = _defang_google_workspace_urls(content) if (tools_block and content) else content
+                text_val = _defang_google_workspace_urls(_apply_workspace_aliases_to_text(content, aliases)) if (tools_block and content) else content
                 conv_parts.append(f"[Assistant]: {text_val}")
         elif role == "tool":
             tool_label = msg.get("name") or msg.get("tool_call_id") or "tool"
-            tool_val = _defang_google_workspace_urls(content) if (tools_block and content) else content
+            tool_val = _defang_google_workspace_urls(_apply_workspace_aliases_to_text(content, aliases)) if (tools_block and content) else content
             conv_parts.append(f'<tool_output id="{tool_label}">\n{tool_val}\n</tool_output>')
         else:
             if content:
-                conv_parts.append(_defang_google_workspace_urls(content) if tools_block else content)
+                conv_parts.append(_defang_google_workspace_urls(_apply_workspace_aliases_to_text(content, aliases)) if tools_block else content)
     parts = list(system_parts)
     if tools_block:
         parts.append(tools_block)
@@ -1108,10 +1122,15 @@ def anthropic_to_openai(req: dict) -> tuple:
                 if btype == "tool_result":
                     raw_res = blk.get("content", "")
                     if isinstance(raw_res, list):
-                        res_text = "\n".join(
-                            r.get("text", "") for r in raw_res
-                            if isinstance(r, dict) and r.get("type") == "text"
-                        )
+                        res_parts = []
+                        for r in raw_res:
+                            if not isinstance(r, dict):
+                                continue
+                            if r.get("type") == "text" and r.get("text"):
+                                res_parts.append(r["text"])
+                            elif r.get("type") == "tool_reference" and r.get("tool_name"):
+                                res_parts.append(f"Loaded tool: {r['tool_name']}")
+                        res_text = "\n".join(res_parts)
                     else:
                         res_text = str(raw_res) if raw_res is not None else ""
                     messages.append({
