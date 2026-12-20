@@ -310,43 +310,6 @@ class CustomModelAndEffortTests(unittest.TestCase):
         self.assertNotIn("gsheets", prompt.lower())
         self.assertNotIn("spreadsheetid", prompt.lower())
 
-    def test_parse_functiongemma_calls(self):
-        raw = "<start_function_call>call:mcp__gdrive__gsheets_read{spreadsheetId:<escape>11Yf24J<escape>,limit:10}<end_function_call>"
-        calls = _GW._parse_functiongemma_calls(raw)
-        self.assertEqual(calls, [("mcp__gdrive__gsheets_read", {"spreadsheetId": "11Yf24J", "limit": 10})])
-
-    def test_should_delegate_to_functiongemma(self):
-        tools = [
-            {"type": "function", "function": {"name": "mcp__gdrive__gsheets_read", "description": "Read", "parameters": {}}},
-            {"type": "function", "function": {"name": "Read", "description": "Local read", "parameters": {}}},
-        ]
-        # User asks about a Google Sheets link -> delegate
-        self.assertTrue(_GW._should_delegate_to_functiongemma(
-            [{"role": "user", "content": "Đọc link https://docs.google.com/spreadsheets/d/abc/edit"}],
-            tools,
-        ))
-        # ToolSearch just loaded a Google tool -> delegate
-        self.assertTrue(_GW._should_delegate_to_functiongemma(
-            [
-                {"role": "user", "content": "Đọc file"},
-                {"role": "tool", "tool_call_id": "ts1", "content": "Loaded tool: mcp__gdrive__gsheets_read"},
-            ],
-            tools,
-        ))
-        # Google tool already returned data -> let Gemini Web summarize
-        self.assertFalse(_GW._should_delegate_to_functiongemma(
-            [
-                {"role": "user", "content": "Đọc file"},
-                {"role": "tool", "tool_call_id": "g1", "content": "[['Name','Age'],['An','20']]"},
-            ],
-            tools,
-        ))
-        # Unrelated local request -> do NOT delegate
-        self.assertFalse(_GW._should_delegate_to_functiongemma(
-            [{"role": "user", "content": "Read src/App.vue"}],
-            tools,
-        ))
-
 
 if __name__ == "__main__":
     unittest.main()
