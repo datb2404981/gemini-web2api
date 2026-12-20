@@ -458,6 +458,11 @@ _WORKSPACE_ERR_RE = re.compile(
     r"because required Gmail settings are off\.\s*Turn on these settings to continue\.\s*",
     re.IGNORECASE,
 )
+_WORKSPACE_BLOCKED_FALLBACK = (
+    "Gemini Web bị chặn bởi Google Workspace extension khi gặp link Google Docs/Sheets. "
+    "Hãy vào https://gemini.google.com/app → Settings → Apps để tắt Google Workspace "
+    "(hoặc gửi riêng ID file thay vì link đầy đủ để dùng MCP gdrive)."
+)
 
 
 def _format_elicitations(text: str) -> str:
@@ -539,6 +544,7 @@ class _StreamTagFilter:
         self._on_elicitation = on_elicitation
         self._buf = ""
         self._mode = None
+        self.dropped_workspace_err = False
 
     def feed(self, s: str):
         if not s:
@@ -612,6 +618,7 @@ class _StreamTagFilter:
             elif self._mode == "workspace_err":
                 m = _WORKSPACE_ERR_RE.match(self._buf)
                 if m:
+                    self.dropped_workspace_err = True
                     self._buf = self._buf[m.end():].lstrip("\r\n")
                     self._mode = None
                 elif "\n" in self._buf and "Gmail settings" not in self._buf:
@@ -655,6 +662,8 @@ class _StreamTagFilter:
                 self._on_text(_format_elicitations(self._buf))
             elif self._mode == "workspace_err":
                 cleaned = _WORKSPACE_ERR_RE.sub("", self._buf)
+                if cleaned != self._buf:
+                    self.dropped_workspace_err = True
                 if cleaned:
                     self._on_text(cleaned)
         self._buf = ""
@@ -1119,6 +1128,12 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 if pair.startswith("key=") and pair[4:] in keys:
                     return True
         return False
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -1716,6 +1731,8 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
                 flush_followup()
                 close_text_if_open()
+                if not emitted_any and tag_filter.dropped_workspace_err:
+                    emit_raw_text(_WORKSPACE_BLOCKED_FALLBACK)
                 if not emitted_any:
                     ensure_text_open()
                     flush_followup()

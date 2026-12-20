@@ -186,6 +186,21 @@ class CustomModelAndEffortTests(unittest.TestCase):
         flt.flush()
         self.assertEqual("".join(out_text).strip(), "Real answer.")
 
+    def test_stream_tag_filter_tracks_dropped_workspace_err(self):
+        out1 = []
+        flt1 = _GW._StreamTagFilter(on_text=out1.append)
+        flt1.feed("I can't use Google Drive because required Gmail settings are off. Turn on these settings to continue.")
+        flt1.flush()
+        self.assertEqual("".join(out1), "")
+        self.assertTrue(flt1.dropped_workspace_err)
+
+        out2 = []
+        flt2 = _GW._StreamTagFilter(on_text=out2.append)
+        flt2.feed("Hello world")
+        flt2.flush()
+        self.assertEqual("".join(out2), "Hello world")
+        self.assertFalse(flt2.dropped_workspace_err)
+
 
 if __name__ == "__main__":
     unittest.main()
