@@ -1,7 +1,16 @@
+import importlib.util
+import pathlib
 import unittest
 
 from gemini_web2api.gemini import clean_text
 from gemini_web2api.models import resolve_model
+
+_SPEC = importlib.util.spec_from_file_location(
+    "gemini_web2api_standalone",
+    str(pathlib.Path(__file__).resolve().parent.parent / "gemini_web2api.py"),
+)
+_GW = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_GW)
 
 
 class CustomModelAndEffortTests(unittest.TestCase):
@@ -52,6 +61,34 @@ class CustomModelAndEffortTests(unittest.TestCase):
             clean_text(raw),
             "Done.\n\n**Chọn hướng đi:**\n- Phương án A\n- Phương án B",
         )
+
+    def test_parse_elicitations_group_for_ask_user_question(self):
+        raw = (
+            '<ElicitationsGroup message="Chọn hướng đi tiếp theo:">\n'
+            '  <Elicitation label="Option 1" query="Run option 1"/>\n'
+            '  <Elicitation label="Option 2" query="Run option 2"/>\n'
+            '</ElicitationsGroup>'
+        )
+        parsed = _GW._parse_elicitations_group(raw)
+        self.assertIsNotNone(parsed)
+        q = parsed["questions"][0]
+        self.assertEqual(q["question"], "Chọn hướng đi tiếp theo:")
+        self.assertLessEqual(len(q["header"]), 12)
+        self.assertFalse(q["multiSelect"])
+        self.assertEqual(len(q["options"]), 2)
+        self.assertEqual(q["options"][0], {"label": "Option 1", "description": "Run option 1"})
+
+    def test_parse_elicitations_group_requires_at_least_two_options_and_caps_at_four(self):
+        one = '<ElicitationsGroup message="Q?"><Elicitation label="Only 1" query="q1"/></ElicitationsGroup>'
+        self.assertIsNone(_GW._parse_elicitations_group(one))
+
+        five = (
+            '<ElicitationsGroup message="Pick:">'
+            + "".join(f'<Elicitation label="L{i}" query="Q{i}"/>' for i in range(5))
+            + "</ElicitationsGroup>"
+        )
+        parsed = _GW._parse_elicitations_group(five)
+        self.assertEqual(len(parsed["questions"][0]["options"]), 4)
 
 
 if __name__ == "__main__":
