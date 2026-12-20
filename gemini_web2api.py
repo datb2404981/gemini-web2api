@@ -452,6 +452,7 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
 
 _FOLLOWUP_RE = re.compile(r'<FollowUp\b(?:"[^"]*"|\'[^\']*\'|[^>"\'])*(?:/>|>.*?</FollowUp>)', re.DOTALL)
 _ELICITATIONS_RE = re.compile(r'<ElicitationsGroup\b[^>]*>.*?</ElicitationsGroup>\s*', re.DOTALL)
+_ORCH_NOTE_RE = re.compile(r'<orchestrator_note\b[^>]*>.*?</orchestrator_note>\s*', re.DOTALL)
 _WORKSPACE_ERR_RE = re.compile(
     r"\s*I can['’]t use (?:Google Drive|Google Workspace|Workspace|Gmail|Google Docs) "
     r"because required Gmail settings are off\.\s*Turn on these settings to continue\.\s*",
@@ -511,6 +512,8 @@ def clean_gemini_text(text: str, strip: bool = True, format_elicitations: bool =
         '', text, flags=re.DOTALL
     )
     text = re.sub(r'<tool_output\b[^>]*>.*?</tool_output>\s*', '', text, flags=re.DOTALL)
+    text = _ORCH_NOTE_RE.sub('', text)
+    text = re.sub(r'\[Orchestrator\]:[^\n]*(?:\n(?!\n)[^\n]*)*\n*', '', text)
     text = _FOLLOWUP_RE.sub('', text)
     text = _WORKSPACE_ERR_RE.sub('', text)
     if format_elicitations:
@@ -524,6 +527,8 @@ class _StreamTagFilter:
     _OPENERS = (
         ("<FollowUp", "followup"),
         ("<tool_output", "tool_output"),
+        ("<orchestrator_note", "orch_note"),
+        ("[Orchestrator]:", "orch_bare"),
         ("<ElicitationsGroup", "elicitation"),
         ("I can't use ", "workspace_err"),
         ("I can’t use ", "workspace_err"),
@@ -577,6 +582,28 @@ class _StreamTagFilter:
                     self._buf = self._buf[end_idx + len("</tool_output>"):].lstrip("\r\n")
                     self._mode = None
                 elif len(self._buf) > 16384:
+                    self._buf = ""
+                    self._mode = None
+                    break
+                else:
+                    break
+            elif self._mode == "orch_note":
+                end_idx = self._buf.find("</orchestrator_note>")
+                if end_idx != -1:
+                    self._buf = self._buf[end_idx + len("</orchestrator_note>"):].lstrip("\r\n")
+                    self._mode = None
+                elif len(self._buf) > 4096:
+                    self._buf = ""
+                    self._mode = None
+                    break
+                else:
+                    break
+            elif self._mode == "orch_bare":
+                end_idx = self._buf.find("\n\n")
+                if end_idx != -1:
+                    self._buf = self._buf[end_idx + 2:].lstrip("\r\n")
+                    self._mode = None
+                elif len(self._buf) > 4096:
                     self._buf = ""
                     self._mode = None
                     break
@@ -833,12 +860,14 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
         parts.append(tools_block)
     parts.extend(conv_parts)
     if tools_block:
-        names_preview = ", ".join(tool_names[:25])
+        names_preview = ", ".join(tool_names[:8])
         parts.append(
-            f"[Orchestrator]: Active local tools: {names_preview}.\n"
-            "When the user asks to edit, write, read, or run something, ACT IMMEDIATELY by emitting ```tool_call blocks FIRST with no long explanation. "
-            "The host executes these blocks on the user's local disk — NEVER claim you cannot edit/access local files when Edit/Write/Read/Bash is listed above. "
-            "Emit PLAIN TEXT ```tool_call blocks only (never native tool_code) and never repeat <tool_output> blocks."
+            f"<orchestrator_note>\n"
+            f"Active tools: {names_preview}.\n"
+            "When the user asks to edit, write, read, or run something, emit ```tool_call blocks FIRST with no long explanation. "
+            "The host executes them locally — never claim you lack file/tool access. "
+            "Emit PLAIN TEXT ```tool_call blocks only (never native tool_code) and never echo <tool_output> or <orchestrator_note>.\n"
+            "</orchestrator_note>"
         )
     return "\n\n".join(p for p in parts if p), images
 

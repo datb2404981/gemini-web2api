@@ -158,7 +158,8 @@ class CustomModelAndEffortTests(unittest.TestCase):
             {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
         ]
         prompt, _ = _GW.messages_to_prompt(msgs, tools)
-        self.assertIn("Active local tools: Edit, Read.", prompt)
+        self.assertIn("<orchestrator_note>", prompt)
+        self.assertIn("Active tools: Edit, Read.", prompt)
         self.assertIn('<tool_output id="call_1">', prompt)
 
     def test_parse_tool_calls_supports_inner_code_fences(self):
@@ -171,6 +172,19 @@ class CustomModelAndEffortTests(unittest.TestCase):
         self.assertEqual(clean, "")
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["function"]["name"], "Edit")
+
+    def test_stream_tag_filter_strips_echoed_orchestrator_note(self):
+        out_text = []
+        flt = _GW._StreamTagFilter(on_text=out_text.append)
+        sample = (
+            "<orchestrator_note>\nActive tools: Edit.\n</orchestrator_note>\n"
+            "[Orchestrator]: Active local tools: Edit.\n\n"
+            "Real answer."
+        )
+        for i in range(0, len(sample), 5):
+            flt.feed(sample[i:i + 5])
+        flt.flush()
+        self.assertEqual("".join(out_text).strip(), "Real answer.")
 
 
 if __name__ == "__main__":
