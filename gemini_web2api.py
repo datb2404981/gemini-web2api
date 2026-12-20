@@ -769,12 +769,16 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
     conv_parts = []
     images = []
     tools_block = None
+    tool_names = []
     if tools:
         tool_defs = []
         for tool in tools:
             fn = tool.get("function", tool) if tool.get("type") == "function" else tool
+            t_name = fn.get("name", tool.get("name", ""))
+            if t_name:
+                tool_names.append(t_name)
             tool_defs.append({
-                "name": fn.get("name", tool.get("name", "")),
+                "name": t_name,
                 "description": fn.get("description", tool.get("description", "")),
                 "parameters": fn.get("parameters", tool.get("parameters", {})),
             })
@@ -784,7 +788,7 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
                 "IMPORTANT — TEXT-BASED TOOL PROTOCOL:\n"
                 "Do NOT invoke Gemini's native/built-in function-calling or `tool_code` runtime (native calls will fail with INVALID_ARGUMENT). "
                 "Instead, write PLAIN TEXT Markdown fenced code blocks with language `tool_call` in your normal reply; "
-                "the external orchestrator parses those text blocks, executes them, and sends `[Tool result for ...]` in the next turn.\n\n"
+                "the external orchestrator parses those text blocks, executes them, and sends `<tool_output id=\"...\">...</tool_output>` in the next turn.\n\n"
                 "Format (plain Markdown text):\n"
                 '```tool_call\n{"name": "func_name", "arguments": {...}}\n```\n\n'
                 f"Schemas:\n{tools_json}"
@@ -829,10 +833,12 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
         parts.append(tools_block)
     parts.extend(conv_parts)
     if tools_block:
+        names_preview = ", ".join(tool_names[:25])
         parts.append(
-            "[Orchestrator]: Emit PLAIN TEXT ```tool_call blocks only (never native tool_code/function calls, which fail with INVALID_ARGUMENT). "
-            "Never claim tools/files/Linear are unavailable; output ```tool_call blocks for any needed tools from Schemas above. "
-            "Never repeat or echo <tool_output> blocks in your reply."
+            f"[Orchestrator]: Active local tools: {names_preview}.\n"
+            "When the user asks to edit, write, read, or run something, ACT IMMEDIATELY by emitting ```tool_call blocks FIRST with no long explanation. "
+            "The host executes these blocks on the user's local disk — NEVER claim you cannot edit/access local files when Edit/Write/Read/Bash is listed above. "
+            "Emit PLAIN TEXT ```tool_call blocks only (never native tool_code) and never repeat <tool_output> blocks."
         )
     return "\n\n".join(p for p in parts if p), images
 
@@ -992,26 +998,61 @@ def anthropic_to_openai(req: dict) -> tuple:
     return messages, (openai_tools or None)
 
 
+def _try_parse_tool_json(raw: str):
+    try:
+        data = json.loads(raw.strip(), strict=False)
+        if isinstance(data, dict) and data.get("name"):
+            return data
+    except (json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return None
+
+
 def parse_tool_calls(text: str) -> tuple:
-    """Extract tool_call blocks. Returns (clean_text, tool_calls_list)."""
+    """Extract tool_call blocks (supports inner ``` fences). Returns (clean_text, tool_calls_list)."""
     tool_calls = []
-    pattern = r'```tool_call\s*\r?\n(.*?)\r?\n\s*```'
-    for match in re.findall(pattern, text, re.DOTALL):
-        try:
-            data = json.loads(match.strip(), strict=False)
-            args = data.get("arguments", {})
-            args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
-            tool_calls.append({
-                "id": f"call_{uuid.uuid4().hex[:8]}",
-                "type": "function",
-                "function": {
-                    "name": data["name"],
-                    "arguments": args_str,
-                },
-            })
-        except (json.JSONDecodeError, KeyError):
-            pass
-    clean = re.sub(pattern, '', text, flags=re.DOTALL).strip()
+    clean_parts = []
+    pos = 0
+    marker = "```tool_call"
+    while True:
+        start = text.find(marker, pos)
+        if start == -1:
+            clean_parts.append(text[pos:])
+            break
+        nl = text.find("\n", start)
+        if nl == -1 or text[start + len(marker):nl].strip() != "":
+            clean_parts.append(text[pos:start + len(marker)])
+            pos = start + len(marker)
+            continue
+        search_from = nl + 1
+        parsed = None
+        end_idx = -1
+        while True:
+            cand = text.find("```", search_from)
+            if cand == -1:
+                break
+            parsed = _try_parse_tool_json(text[nl + 1:cand])
+            if parsed is not None:
+                end_idx = cand
+                break
+            search_from = cand + 3
+        if parsed is None:
+            clean_parts.append(text[pos:nl + 1])
+            pos = nl + 1
+            continue
+        clean_parts.append(text[pos:start])
+        args = parsed.get("arguments", {})
+        args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+        tool_calls.append({
+            "id": f"call_{uuid.uuid4().hex[:8]}",
+            "type": "function",
+            "function": {
+                "name": parsed["name"],
+                "arguments": args_str,
+            },
+        })
+        pos = end_idx + 3
+    clean = "".join(clean_parts).strip()
     return clean, tool_calls
 
 
@@ -1603,32 +1644,44 @@ class GeminiHandler(BaseHTTPRequestHandler):
                                     emit_text(pending[:nl + 1])
                                     pending = pending[nl + 1:]
                                     continue
-                                end_idx = pending.find("```", nl + 1)
-                                if end_idx == -1:
-                                    break
-                                raw_block = pending[nl + 1:end_idx].strip()
+                                search_from = nl + 1
+                                data = None
+                                end_idx = -1
+                                while True:
+                                    cand = pending.find("```", search_from)
+                                    if cand == -1:
+                                        break
+                                    data = _try_parse_tool_json(pending[nl + 1:cand])
+                                    if data is not None:
+                                        end_idx = cand
+                                        break
+                                    search_from = cand + 3
+                                if data is None:
+                                    first_end = pending.find("```", nl + 1)
+                                    if first_end == -1:
+                                        break
+                                    raw_cand = pending[nl + 1:first_end].strip()
+                                    if len(pending) < 32768 and (raw_cand.count("{") > raw_cand.count("}") or not raw_cand.endswith("}")):
+                                        break
+                                    in_tool_block = False
+                                    emit_text(pending[:first_end + 3])
+                                    pending = pending[first_end + 3:]
+                                    continue
                                 pending = pending[end_idx + 3:]
                                 if pending.startswith("\r\n"):
                                     pending = pending[2:]
                                 elif pending.startswith("\n"):
                                     pending = pending[1:]
                                 in_tool_block = False
-                                try:
-                                    data = json.loads(raw_block, strict=False)
-                                    if isinstance(data, dict) and data.get("name"):
-                                        args = data.get("arguments", {})
-                                        if isinstance(args, str):
-                                            try:
-                                                args = json.loads(args, strict=False)
-                                            except (json.JSONDecodeError, TypeError):
-                                                args = {}
-                                        if not isinstance(args, dict):
-                                            args = {}
-                                        emit_tool_use(data["name"], args)
-                                    else:
-                                        emit_text(f"{MARKER}\n{raw_block}\n```")
-                                except (json.JSONDecodeError, TypeError):
-                                    emit_text(f"{MARKER}\n{raw_block}\n```")
+                                args = data.get("arguments", {})
+                                if isinstance(args, str):
+                                    try:
+                                        args = json.loads(args, strict=False)
+                                    except (json.JSONDecodeError, TypeError):
+                                        args = {}
+                                if not isinstance(args, dict):
+                                    args = {}
+                                emit_tool_use(data["name"], args)
                     if pending:
                         emit_text(pending)
 

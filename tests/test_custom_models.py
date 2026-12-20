@@ -148,6 +148,30 @@ class CustomModelAndEffortTests(unittest.TestCase):
         flt.flush()
         self.assertEqual("".join(out_text), "I can't use that library.\n")
 
+    def test_messages_to_prompt_lists_active_tools_and_tool_output(self):
+        tools = [
+            {"type": "function", "function": {"name": "Edit", "description": "Edit file", "parameters": {}}},
+            {"type": "function", "function": {"name": "Read", "description": "Read file", "parameters": {}}},
+        ]
+        msgs = [
+            {"role": "user", "content": "Fix it"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+        ]
+        prompt, _ = _GW.messages_to_prompt(msgs, tools)
+        self.assertIn("Active local tools: Edit, Read.", prompt)
+        self.assertIn('<tool_output id="call_1">', prompt)
+
+    def test_parse_tool_calls_supports_inner_code_fences(self):
+        raw = (
+            '```tool_call\n'
+            '{"name": "Edit", "arguments": {"new_string": "```rust\nfn main() {}\n```"}}\n'
+            '```'
+        )
+        clean, calls = _GW.parse_tool_calls(raw)
+        self.assertEqual(clean, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "Edit")
+
 
 if __name__ == "__main__":
     unittest.main()
