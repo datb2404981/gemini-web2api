@@ -157,6 +157,9 @@ def _get_url() -> str:
     )
 
 
+_FOLLOWUP_RE = re.compile(r'<FollowUp\b(?:"[^"]*"|\'[^\']*\'|[^>"\'])*(?:/>|>.*?</FollowUp>)', re.DOTALL)
+
+
 def _format_elicitations(text: str) -> str:
     def _repl(match):
         header_attrs = match.group(1) or ""
@@ -180,6 +183,7 @@ def clean_text(text: str, strip: bool = True) -> str:
     )
     text = re.sub(r'http://googleusercontent\.com/card_content/\d+\n?', '', text)
     text = re.sub(r'<tool_output\b[^>]*>.*?</tool_output>\s*', '', text, flags=re.DOTALL)
+    text = _FOLLOWUP_RE.sub('', text)
     text = _format_elicitations(text)
     return text.strip() if strip else text
 

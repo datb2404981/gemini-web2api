@@ -450,6 +450,10 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
             raise
 
 
+_FOLLOWUP_RE = re.compile(r'<FollowUp\b(?:"[^"]*"|\'[^\']*\'|[^>"\'])*(?:/>|>.*?</FollowUp>)', re.DOTALL)
+_ELICITATIONS_RE = re.compile(r'<ElicitationsGroup\b[^>]*>.*?</ElicitationsGroup>\s*', re.DOTALL)
+
+
 def _format_elicitations(text: str) -> str:
     def _repl(match):
         header_attrs = match.group(1) or ""
@@ -502,12 +506,106 @@ def clean_gemini_text(text: str, strip: bool = True, format_elicitations: bool =
         '', text, flags=re.DOTALL
     )
     text = re.sub(r'<tool_output\b[^>]*>.*?</tool_output>\s*', '', text, flags=re.DOTALL)
+    text = _FOLLOWUP_RE.sub('', text)
     if format_elicitations:
         text = _format_elicitations(text)
     return text.strip() if strip else text
 
 
-def extract_response_text(raw: str) -> str:
+class _StreamTagFilter:
+    """Buffer and filter Gemini Web internal XML tags across arbitrary SSE chunks."""
+
+    _OPENERS = (
+        ("<FollowUp", "followup"),
+        ("<tool_output", "tool_output"),
+        ("<ElicitationsGroup", "elicitation"),
+    )
+
+    def __init__(self, on_text, on_elicitation=None):
+        self._on_text = on_text
+        self._on_elicitation = on_elicitation
+        self._buf = ""
+        self._mode = None
+
+    def feed(self, s: str):
+        if not s:
+            return
+        self._buf += s
+        while self._buf:
+            if self._mode is None:
+                found = [(self._buf.find(op), op, mode) for op, mode in self._OPENERS]
+                found = [item for item in found if item[0] != -1]
+                if found:
+                    idx, _, next_mode = min(found, key=lambda x: x[0])
+                    if idx > 0:
+                        self._on_text(self._buf[:idx])
+                    self._buf = self._buf[idx:]
+                    self._mode = next_mode
+                else:
+                    hold = 0
+                    for op, _ in self._OPENERS:
+                        for k in range(min(len(self._buf), len(op) - 1), 0, -1):
+                            if self._buf.endswith(op[:k]) and k > hold:
+                                hold = k
+                    safe = self._buf[:-hold] if hold else self._buf
+                    if safe:
+                        self._on_text(safe)
+                    self._buf = self._buf[len(safe):]
+                    break
+            elif self._mode == "followup":
+                m = _FOLLOWUP_RE.match(self._buf)
+                if m:
+                    self._buf = self._buf[m.end():].lstrip("\r\n")
+                    self._mode = None
+                elif len(self._buf) > 2048:
+                    self._buf = ""
+                    self._mode = None
+                    break
+                else:
+                    break
+            elif self._mode == "tool_output":
+                end_idx = self._buf.find("</tool_output>")
+                if end_idx != -1:
+                    self._buf = self._buf[end_idx + len("</tool_output>"):].lstrip("\r\n")
+                    self._mode = None
+                elif len(self._buf) > 16384:
+                    self._buf = ""
+                    self._mode = None
+                    break
+                else:
+                    break
+            else:
+                end_idx = self._buf.find("</ElicitationsGroup>")
+                if end_idx != -1:
+                    block_end = end_idx + len("</ElicitationsGroup>")
+                    block = self._buf[:block_end]
+                    remaining = self._buf[block_end:].lstrip("\r\n")
+                    self._buf = ""
+                    self._mode = None
+                    if self._on_elicitation is not None:
+                        self._on_elicitation(block)
+                    else:
+                        self._on_text(_format_elicitations(block))
+                    self._buf = remaining + self._buf
+                elif len(self._buf) > 8192:
+                    self._on_text(_format_elicitations(self._buf))
+                    self._buf = ""
+                    self._mode = None
+                    break
+                else:
+                    break
+
+    def flush(self):
+        if self._buf:
+            if self._mode is None:
+                self._on_text(self._buf)
+            elif self._mode == "elicitation":
+                self._on_text(_format_elicitations(self._buf))
+        self._buf = ""
+        self._mode = None
+
+
+def extract_response_text(raw: str, format_elicitations: bool = True) -> str:
     """Parse StreamGenerate response to extract final text."""
     import re as _re
     bard_err = _re.search(r'BardErrorInfo"?,?\s*\[(\d+)', raw)
@@ -537,7 +635,7 @@ def extract_response_text(raw: str) -> str:
         if t.strip():
             text = t
             break
-    return clean_gemini_text(text)
+    return clean_gemini_text(text, format_elicitations=format_elicitations)
 
 
 # ─── OpenAI Format Helpers ───────────────────────────────────────────────────
@@ -764,9 +862,6 @@ ANTHROPIC_MODEL_MAP = {
     "claude-sonnet-4-5-20250929": "gemini-3.7-flash",
     "claude-haiku-4-5-neon": "gemini-4-neon",
 }
-
-
-_FOLLOWUP_RE = re.compile(r'<FollowUp\b(?:"[^"]*"|\'[^\']*\'|[^>"\'])*(?:/>|>.*?</FollowUp>)', re.DOTALL)
 
 
 def anthropic_to_openai(req: dict) -> tuple:
@@ -1059,9 +1154,9 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return None, None, None, f"Unknown model: {model_name}"
         return model_name, cfg["mode"], (think_override if think_override is not None else cfg["think"]), None
 
-    def _call_gemini(self, prompt, model_id, think_mode, tools, file_refs=None):
+    def _call_gemini(self, prompt, model_id, think_mode, tools, file_refs=None, format_elicitations: bool = True):
         raw = gemini_stream_generate(prompt, model_id, think_mode, file_refs)
-        text = extract_response_text(raw)
+        text = extract_response_text(raw, format_elicitations=format_elicitations)
         tool_calls = None
         if tools and text:
             text, tool_calls = parse_tool_calls(text)
@@ -1101,11 +1196,18 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 first_chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
                                "model": model_name, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]}
                 self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode())
-                for delta_text in gemini_stream_generate_iter(prompt, model_id, think_mode, file_refs):
+                def emit_openai_delta(s: str):
+                    if not s:
+                        return
                     chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                             "model": model_name, "choices": [{"index": 0, "delta": {"content": delta_text}, "finish_reason": None}]}
+                             "model": model_name, "choices": [{"index": 0, "delta": {"content": s}, "finish_reason": None}]}
                     self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
                     self.wfile.flush()
+
+                tag_filter = _StreamTagFilter(on_text=emit_openai_delta)
+                for delta_text in gemini_stream_generate_iter(prompt, model_id, think_mode, file_refs):
+                    tag_filter.feed(delta_text)
+                tag_filter.flush()
                 # Final chunk
                 chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
                          "model": model_name, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
@@ -1396,81 +1498,16 @@ class GeminiHandler(BaseHTTPRequestHandler):
                         "delta": {"type": "text_delta", "text": s},
                     })
 
-                FU_OPEN = "<FollowUp"
-                EL_OPEN = "<ElicitationsGroup"
-                EL_CLOSE = "</ElicitationsGroup>"
-                fu_buf = ""
-                tag_mode = None
+                def handle_elicitation(block: str):
+                    payload = _parse_elicitations_group(block) if (has_ask_user_question and emitted_tools == 0) else None
+                    if payload:
+                        emit_tool_use("AskUserQuestion", payload)
+                    else:
+                        emit_raw_text(_format_elicitations(block))
 
-                def emit_text(s: str):
-                    nonlocal fu_buf, tag_mode
-                    if not s:
-                        return
-                    fu_buf += s
-                    while fu_buf:
-                        if tag_mode is None:
-                            idx_fu = fu_buf.find(FU_OPEN)
-                            idx_el = fu_buf.find(EL_OPEN)
-                            candidates = [(i, "followup") for i in (idx_fu,) if i != -1] + [
-                                (i, "elicitation") for i in (idx_el,) if i != -1
-                            ]
-                            if candidates:
-                                idx, next_mode = min(candidates, key=lambda x: x[0])
-                                emit_raw_text(fu_buf[:idx])
-                                fu_buf = fu_buf[idx:]
-                                tag_mode = next_mode
-                            else:
-                                hold = 0
-                                for opener in (FU_OPEN, EL_OPEN):
-                                    for k in range(min(len(fu_buf), len(opener) - 1), 0, -1):
-                                        if fu_buf.endswith(opener[:k]) and k > hold:
-                                            hold = k
-                                safe = fu_buf[:-hold] if hold else fu_buf
-                                emit_raw_text(safe)
-                                fu_buf = fu_buf[len(safe):]
-                                break
-                        elif tag_mode == "followup":
-                            m = _FOLLOWUP_RE.match(fu_buf)
-                            if m:
-                                fu_buf = fu_buf[m.end():].lstrip("\r\n")
-                                tag_mode = None
-                            elif len(fu_buf) > 2048:
-                                fu_buf = ""
-                                tag_mode = None
-                                break
-                            else:
-                                break
-                        else:
-                            end_idx = fu_buf.find(EL_CLOSE)
-                            if end_idx != -1:
-                                block_end = end_idx + len(EL_CLOSE)
-                                block = fu_buf[:block_end]
-                                remaining = fu_buf[block_end:].lstrip("\r\n")
-                                fu_buf = ""
-                                tag_mode = None
-                                payload = _parse_elicitations_group(block) if (has_ask_user_question and emitted_tools == 0) else None
-                                if payload:
-                                    emit_tool_use("AskUserQuestion", payload)
-                                else:
-                                    emit_raw_text(_format_elicitations(block))
-                                fu_buf = remaining
-                            elif len(fu_buf) > 8192:
-                                emit_raw_text(_format_elicitations(fu_buf))
-                                fu_buf = ""
-                                tag_mode = None
-                                break
-                            else:
-                                break
-
-                def flush_followup():
-                    nonlocal fu_buf, tag_mode
-                    if fu_buf:
-                        if tag_mode is None:
-                            emit_raw_text(fu_buf)
-                        elif tag_mode == "elicitation":
-                            emit_raw_text(_format_elicitations(fu_buf))
-                    fu_buf = ""
-                    tag_mode = None
+                tag_filter = _StreamTagFilter(on_text=emit_raw_text, on_elicitation=handle_elicitation)
+                emit_text = tag_filter.feed
+                flush_followup = tag_filter.flush
 
                 def emit_tool_use(name: str, args_obj: dict):
                     nonlocal block_idx, emitted_tools, emitted_any, out_chars
@@ -1586,13 +1623,28 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            text, tool_calls = self._call_gemini(prompt, model_id, think_mode, tools, file_refs)
+            text, tool_calls = self._call_gemini(
+                prompt, model_id, think_mode, tools, file_refs,
+                format_elicitations=not has_ask_user_question,
+            )
         except Exception as e:
             self._send_anthropic_error("api_error", f"upstream error: {e}", 502)
             return
 
-        if text:
-            text = _FOLLOWUP_RE.sub("", text).strip()
+        if has_ask_user_question and not tool_calls and text and "<ElicitationsGroup" in text:
+            payload = _parse_elicitations_group(text)
+            if payload:
+                text = _ELICITATIONS_RE.sub("", text).strip()
+                tool_calls = [{
+                    "id": f"call_{uuid.uuid4().hex[:8]}",
+                    "type": "function",
+                    "function": {
+                        "name": "AskUserQuestion",
+                        "arguments": json.dumps(payload, ensure_ascii=False),
+                    },
+                }]
+            else:
+                text = _format_elicitations(text).strip()
 
         content_blocks = []
         if text:

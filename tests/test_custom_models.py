@@ -90,6 +90,32 @@ class CustomModelAndEffortTests(unittest.TestCase):
         parsed = _GW._parse_elicitations_group(five)
         self.assertEqual(len(parsed["questions"][0]["options"]), 4)
 
+    def test_clean_text_strips_followup_tags(self):
+        raw = 'Hello<FollowUp label="Next" query="q"/>\nWorld'
+        self.assertEqual(clean_text(raw), "Hello\nWorld")
+
+    def test_stream_tag_filter_across_small_chunks(self):
+        out_text = []
+        elicitations = []
+        flt = _GW._StreamTagFilter(
+            on_text=out_text.append,
+            on_elicitation=elicitations.append,
+        )
+        sample = (
+            'Start '
+            '<FollowUp label="x" query="y"/>'
+            '<tool_output id="c1">hidden</tool_output>'
+            'Mid '
+            '<ElicitationsGroup message="Pick:"><Elicitation label="A" query="qa"/><Elicitation label="B" query="qb"/></ElicitationsGroup>'
+            'End'
+        )
+        for i in range(0, len(sample), 5):
+            flt.feed(sample[i:i + 5])
+        flt.flush()
+        self.assertEqual("".join(out_text), "Start Mid End")
+        self.assertEqual(len(elicitations), 1)
+        self.assertIn("ElicitationsGroup", elicitations[0])
+
 
 if __name__ == "__main__":
     unittest.main()
