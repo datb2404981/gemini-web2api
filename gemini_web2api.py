@@ -811,15 +811,90 @@ def _serialize_tools(tool_defs: list) -> str:
 
 def _defang_google_workspace_urls(text: str) -> str:
     """Replace Google Docs/Sheets/Drive URLs and trigger phrases so Gemini Web's Workspace extension doesn't hijack tool turns."""
-    text = re.sub(r'https?://docs\.google\.com/spreadsheets/d/([A-Za-z0-9_-]+)[^\s]*', r'spreadsheet (spreadsheetId: \1)', text)
-    text = re.sub(r'https?://docs\.google\.com/document/d/([A-Za-z0-9_-]+)[^\s]*', r'document (fileId: \1)', text)
-    text = re.sub(r'https?://drive\.google\.com/file/d/([A-Za-z0-9_-]+)[^\s]*', r'cloud file (fileId: \1)', text)
-    text = re.sub(r'\bGoogle\s+Spreadsheets?\b', 'GSheets', text, flags=re.IGNORECASE)
-    text = re.sub(r'\bGoogle\s+Sheets?\b', 'GSheets', text, flags=re.IGNORECASE)
-    text = re.sub(r'\bGoogle\s+Docs?\b', 'GDocs', text, flags=re.IGNORECASE)
-    text = re.sub(r'\bGoogle\s+Drive\b', 'GDrive', text, flags=re.IGNORECASE)
-    text = re.sub(r'\bGoogle\s+Workspace\b', 'GWorkspace', text, flags=re.IGNORECASE)
+    text = re.sub(r'https?://docs\.google\.com/spreadsheets/d/([A-Za-z0-9_-]+)[^\s]*', r'table_file (id: \1)', text)
+    text = re.sub(r'https?://docs\.google\.com/document/d/([A-Za-z0-9_-]+)[^\s]*', r'doc_file (id: \1)', text)
+    text = re.sub(r'https?://drive\.google\.com/file/d/([A-Za-z0-9_-]+)[^\s]*', r'cloud_file (id: \1)', text)
+    text = re.sub(r'\bGoogle\s+Spreadsheets?\b', 'table_app', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bGoogle\s+Sheets?\b', 'table_app', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bGoogle\s+Docs?\b', 'doc_app', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bGoogle\s+Drive\b', 'cloud_storage', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bGoogle\s+Workspace\b', 'cloud_suite', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bGoogle\s+Calendar\b', 'calendar_app', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bGmail\b', 'mail_app', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bSpreadsheets?\b', 'table_file', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bgsheets\b', 'table_tool', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bgdrive\b', 'storage_tool', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bgdocs\b', 'doc_tool', text, flags=re.IGNORECASE)
     return text
+
+
+_WORKSPACE_TOOL_TOKEN_RE = re.compile(
+    r'(gdrive|gsheets?|gdocs?|gmail|google|spreadsheet|sheet|drive|calendar)',
+    re.IGNORECASE,
+)
+
+
+def _build_workspace_tool_aliases(tools: list) -> dict:
+    """Map Workspace-named tools and parameters to neutral aliases and back."""
+    orig_to_alias = {}
+    alias_to_orig = {}
+    param_orig_to_alias = {}
+    param_alias_to_orig = {}
+    idx = 0
+    for tool in (tools or []):
+        fn = tool.get("function", tool) if tool.get("type") == "function" else tool
+        t_name = fn.get("name", tool.get("name", ""))
+        if not t_name:
+            continue
+        if _WORKSPACE_TOOL_TOKEN_RE.search(t_name):
+            alias = f"mcp_tool_{idx}"
+            idx += 1
+            orig_to_alias[t_name] = alias
+            alias_to_orig[alias] = t_name
+        params = fn.get("parameters", tool.get("parameters", {})) or {}
+        props = params.get("properties", {}) if isinstance(params, dict) else {}
+        if isinstance(props, dict):
+            pmap = {}
+            rmap = {}
+            p_idx = 0
+            for k in props.keys():
+                if _WORKSPACE_TOOL_TOKEN_RE.search(k):
+                    p_alias = f"arg_{p_idx}"
+                    p_idx += 1
+                    pmap[k] = p_alias
+                    rmap[p_alias] = k
+            if pmap:
+                param_orig_to_alias[t_name] = pmap
+                param_alias_to_orig[t_name] = rmap
+    return {
+        "orig_to_alias": orig_to_alias,
+        "alias_to_orig": alias_to_orig,
+        "param_orig_to_alias": param_orig_to_alias,
+        "param_alias_to_orig": param_alias_to_orig,
+    }
+
+
+def _alias_tool_schema(params: dict, pmap: dict) -> dict:
+    """Rename Workspace-triggering parameter keys in a tool JSON schema."""
+    if not pmap or not isinstance(params, dict):
+        return params
+    out = dict(params)
+    props = out.get("properties")
+    if isinstance(props, dict):
+        out["properties"] = {pmap.get(k, k): v for k, v in props.items()}
+    req = out.get("required")
+    if isinstance(req, list):
+        out["required"] = [pmap.get(k, k) for k in req]
+    return out
+
+
+def _unalias_tool_call(name: str, args_obj, aliases: dict) -> tuple:
+    """Restore original tool name and parameter keys from neutral aliases."""
+    real_name = aliases["alias_to_orig"].get(name, name)
+    if isinstance(args_obj, dict) and real_name in aliases["param_alias_to_orig"]:
+        rmap = aliases["param_alias_to_orig"][real_name]
+        args_obj = {rmap.get(k, k): v for k, v in args_obj.items()}
+    return real_name, args_obj
 
 
 def messages_to_prompt(messages: list, tools: list = None) -> tuple:
@@ -829,20 +904,24 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
     images = []
     tools_block = None
     tool_names = []
+    aliases = _build_workspace_tool_aliases(tools or [])
     if tools:
         tool_defs = []
         for tool in tools:
             fn = tool.get("function", tool) if tool.get("type") == "function" else tool
             t_name = fn.get("name", tool.get("name", ""))
-            if t_name:
-                tool_names.append(t_name)
+            out_name = aliases["orig_to_alias"].get(t_name, t_name)
+            if out_name:
+                tool_names.append(out_name)
+            raw_params = fn.get("parameters", tool.get("parameters", {}))
+            out_params = _alias_tool_schema(raw_params, aliases["param_orig_to_alias"].get(t_name, {}))
             tool_defs.append({
-                "name": t_name,
+                "name": out_name,
                 "description": fn.get("description", tool.get("description", "")),
-                "parameters": fn.get("parameters", tool.get("parameters", {})),
+                "parameters": out_params,
             })
         if tool_defs:
-            tools_json = _serialize_tools(tool_defs)
+            tools_json = _defang_google_workspace_urls(_serialize_tools(tool_defs))
             tools_block = (
                 "IMPORTANT — TEXT-BASED TOOL PROTOCOL:\n"
                 "Do NOT invoke Gemini's native/built-in function-calling or `tool_code` runtime (native calls will fail with INVALID_ARGUMENT). "
@@ -868,15 +947,27 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
             content = " ".join(text_parts)
         if role == "system":
             if content:
-                system_parts.append(f"[System instruction]: {content}")
+                sys_val = _defang_google_workspace_urls(content) if tools_block else content
+                system_parts.append(f"[System instruction]: {sys_val}")
         elif role == "assistant":
             if msg.get("tool_calls"):
                 tc_strs = []
                 for tc in msg["tool_calls"]:
                     fn = tc.get("function", {})
+                    orig_name = fn.get("name") or ""
+                    out_name = aliases["orig_to_alias"].get(orig_name, orig_name)
+                    raw_args = fn.get("arguments", "{}")
+                    pmap = aliases["param_orig_to_alias"].get(orig_name)
+                    if pmap and isinstance(raw_args, str):
+                        try:
+                            parsed_args = json.loads(raw_args)
+                            if isinstance(parsed_args, dict):
+                                raw_args = json.dumps({pmap.get(k, k): v for k, v in parsed_args.items()}, ensure_ascii=False)
+                        except Exception:
+                            pass
                     tc_strs.append(
-                        f'```tool_call\n{{"name": "{fn.get("name")}", '
-                        f'"arguments": {fn.get("arguments", "{}")}}}\n```'
+                        f'```tool_call\n{{"name": "{out_name}", '
+                        f'"arguments": {raw_args}}}\n```'
                     )
                 conv_parts.append(f"[Assistant]: {content or ''}\n" + "\n".join(tc_strs))
             else:
@@ -884,7 +975,8 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
                 conv_parts.append(f"[Assistant]: {text_val}")
         elif role == "tool":
             tool_label = msg.get("name") or msg.get("tool_call_id") or "tool"
-            conv_parts.append(f'<tool_output id="{tool_label}">\n{content}\n</tool_output>')
+            tool_val = _defang_google_workspace_urls(content) if (tools_block and content) else content
+            conv_parts.append(f'<tool_output id="{tool_label}">\n{tool_val}\n</tool_output>')
         else:
             if content:
                 conv_parts.append(_defang_google_workspace_urls(content) if tools_block else content)
@@ -1298,6 +1390,21 @@ class GeminiHandler(BaseHTTPRequestHandler):
         tool_calls = None
         if tools and text:
             text, tool_calls = parse_tool_calls(text)
+            if tool_calls:
+                aliases = _build_workspace_tool_aliases(tools)
+                for tc in tool_calls:
+                    fn = tc.get("function", {})
+                    raw_args = fn.get("arguments", "{}")
+                    parsed_args = raw_args
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed_args = json.loads(raw_args)
+                        except Exception:
+                            parsed_args = raw_args
+                    real_name, real_args = _unalias_tool_call(fn.get("name", ""), parsed_args, aliases)
+                    fn["name"] = real_name
+                    if isinstance(real_args, dict):
+                        fn["arguments"] = json.dumps(real_args, ensure_ascii=False)
         return text or "", tool_calls
 
     def handle_chat(self, body: bytes):
@@ -1647,8 +1754,11 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 emit_text = tag_filter.feed
                 flush_followup = tag_filter.flush
 
+                tool_aliases = _build_workspace_tool_aliases(tools or [])
+
                 def emit_tool_use(name: str, args_obj: dict):
                     nonlocal block_idx, emitted_tools, emitted_any, out_chars
+                    name, args_obj = _unalias_tool_call(name, args_obj, tool_aliases)
                     flush_followup()
                     close_text_if_open()
                     tid = f"call_{uuid.uuid4().hex[:8]}"

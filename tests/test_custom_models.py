@@ -202,13 +202,84 @@ class CustomModelAndEffortTests(unittest.TestCase):
         self.assertFalse(flt2.dropped_workspace_err)
 
     def test_messages_to_prompt_defangs_google_workspace_urls_when_tools_active(self):
-        tools = [{"type": "function", "function": {"name": "gsheets_read", "description": "Read", "parameters": {}}}]
+        tools = [{"type": "function", "function": {"name": "gsheets_read", "description": "Read", "parameters": {"type": "object", "properties": {"spreadsheetId": {"type": "string"}}, "required": ["spreadsheetId"]}}}]
         msgs = [{"role": "user", "content": "Read Google Drive / Google Sheets https://docs.google.com/spreadsheets/d/11Yf24J--07rS-VnF8uzTMS4-G3ALwBA41eKsduGwPBQ/edit?usp=sharing"}]
         prompt, _ = _GW.messages_to_prompt(msgs, tools)
-        self.assertIn("spreadsheet (spreadsheetId: 11Yf24J--07rS-VnF8uzTMS4-G3ALwBA41eKsduGwPBQ)", prompt)
-        self.assertIn("GDrive / GSheets", prompt)
+        self.assertIn("table_file (id: 11Yf24J--07rS-VnF8uzTMS4-G3ALwBA41eKsduGwPBQ)", prompt)
+        self.assertIn("cloud_storage / table_app", prompt)
+        self.assertIn("mcp_tool_0", prompt)
+        self.assertIn("arg_0", prompt)
         self.assertNotIn("https://docs.google.com", prompt)
         self.assertNotIn("Google Drive", prompt)
+        self.assertNotIn("spreadsheetId", prompt)
+        self.assertNotIn("gsheets_read", prompt)
+
+    def test_messages_to_prompt_defangs_tools_system_and_tool_outputs(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "mcp__gdrive__gsheets_read",
+                    "description": "Read Google Spreadsheet, Google Drive, Gmail, Google Calendar",
+                    "parameters": {"type": "object", "properties": {"spreadsheetId": {"type": "string"}}, "required": ["spreadsheetId"]},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "GOOGLESHEETS_BATCH_GET",
+                    "description": "Batch get",
+                    "parameters": {},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "GMAIL_FETCH_EMAILS",
+                    "description": "Fetch emails",
+                    "parameters": {},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "Read",
+                    "description": "Read local file",
+                    "parameters": {"type": "object", "properties": {"file_path": {"type": "string"}}},
+                },
+            },
+        ]
+        msgs = [
+            {"role": "system", "content": "You have Google Workspace access."},
+            {"role": "user", "content": "Check it"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "Google Drive returned 1 file."},
+        ]
+        prompt, _ = _GW.messages_to_prompt(msgs, tools)
+        self.assertIn("cloud_suite", prompt)
+        self.assertIn("table_app, cloud_storage, mail_app, calendar_app", prompt)
+        self.assertIn("cloud_storage returned 1 file.", prompt)
+        self.assertIn("mcp_tool_0", prompt)
+        self.assertIn("mcp_tool_1", prompt)
+        self.assertIn("mcp_tool_2", prompt)
+        self.assertIn("Read", prompt)
+        self.assertNotIn("mcp__gdrive__gsheets_read", prompt)
+        self.assertNotIn("GOOGLESHEETS_BATCH_GET", prompt)
+        self.assertNotIn("GMAIL_FETCH_EMAILS", prompt)
+        self.assertNotIn("spreadsheetId", prompt)
+        self.assertNotIn("Google Workspace", prompt)
+        self.assertNotIn("Google Spreadsheet", prompt)
+        self.assertNotIn("Google Drive", prompt)
+        self.assertNotIn("Google Calendar", prompt)
+
+        aliases = _GW._build_workspace_tool_aliases(tools)
+        self.assertEqual(
+            _GW._unalias_tool_call("mcp_tool_0", {"arg_0": "11Yf24J"}, aliases),
+            ("mcp__gdrive__gsheets_read", {"spreadsheetId": "11Yf24J"}),
+        )
+        self.assertEqual(
+            _GW._unalias_tool_call("Read", {"file_path": "a.py"}, aliases),
+            ("Read", {"file_path": "a.py"}),
+        )
 
 
 if __name__ == "__main__":
