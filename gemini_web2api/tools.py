@@ -182,7 +182,7 @@ def parse_tool_calls(text: str) -> tuple:
         clean_parts.append(text[last_end:m.start()])
         last_end = m.end()
         try:
-            data = json.loads(m.group(1).strip())
+            data = json.loads(m.group(1).strip(), strict=False)
             tool_calls.append({
                 "id": f"call_{uuid.uuid4().hex[:8]}",
                 "type": "function",

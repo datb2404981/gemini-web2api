@@ -969,7 +969,7 @@ def parse_tool_calls(text: str) -> tuple:
     pattern = r'```tool_call\s*\r?\n(.*?)\r?\n\s*```'
     for match in re.findall(pattern, text, re.DOTALL):
         try:
-            data = json.loads(match.strip())
+            data = json.loads(match.strip(), strict=False)
             args = data.get("arguments", {})
             args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
             tool_calls.append({
@@ -1585,12 +1585,12 @@ class GeminiHandler(BaseHTTPRequestHandler):
                                     pending = pending[1:]
                                 in_tool_block = False
                                 try:
-                                    data = json.loads(raw_block)
+                                    data = json.loads(raw_block, strict=False)
                                     if isinstance(data, dict) and data.get("name"):
                                         args = data.get("arguments", {})
                                         if isinstance(args, str):
                                             try:
-                                                args = json.loads(args)
+                                                args = json.loads(args, strict=False)
                                             except (json.JSONDecodeError, TypeError):
                                                 args = {}
                                         if not isinstance(args, dict):

@@ -4,6 +4,7 @@ import unittest
 
 from gemini_web2api.gemini import clean_text
 from gemini_web2api.models import resolve_model
+from gemini_web2api.tools import parse_tool_calls as modular_parse_tool_calls
 
 _SPEC = importlib.util.spec_from_file_location(
     "gemini_web2api_standalone",
@@ -115,6 +116,19 @@ class CustomModelAndEffortTests(unittest.TestCase):
         self.assertEqual("".join(out_text), "Start Mid End")
         self.assertEqual(len(elicitations), 1)
         self.assertIn("ElicitationsGroup", elicitations[0])
+
+    def test_parse_tool_calls_allows_raw_newlines_in_json_strings(self):
+        raw = (
+            '```tool_call\n'
+            '{"name": "Edit", "arguments": {"old_string": "line1\nline2", "new_string": "line1\nline3"}}\n'
+            '```'
+        )
+        for fn in (_GW.parse_tool_calls, modular_parse_tool_calls):
+            clean, calls = fn(raw)
+            self.assertEqual(clean, "")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["function"]["name"], "Edit")
+            self.assertIn("line1\\nline2", calls[0]["function"]["arguments"])
 
 
 if __name__ == "__main__":
