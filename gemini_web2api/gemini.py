@@ -157,6 +157,22 @@ def _get_url() -> str:
     )
 
 
+def _format_elicitations(text: str) -> str:
+    def _repl(match):
+        header_attrs = match.group(1) or ""
+        body = match.group(2) or ""
+        msg_m = re.search(r'message=["\']([^"\']+)["\']', header_attrs)
+        lines = []
+        if msg_m:
+            lines.append(f"**{msg_m.group(1).strip()}**")
+        for tag in re.findall(r'<Elicitation\b([^>]*)/?>', body):
+            lbl_m = re.search(r'label=["\']([^"\']+)["\']', tag)
+            if lbl_m:
+                lines.append(f"- {lbl_m.group(1).strip()}")
+        return ("\n".join(lines) + "\n") if lines else ""
+    return re.sub(r'<ElicitationsGroup\b([^>]*)>(.*?)</ElicitationsGroup>\s*', _repl, text, flags=re.DOTALL)
+
+
 def clean_text(text: str, strip: bool = True) -> str:
     text = re.sub(
         r'```(?:python|javascript|text)\?code_(?:reference|stdout)&code_event_index=\d+\n.*?```\n?',
@@ -164,6 +180,7 @@ def clean_text(text: str, strip: bool = True) -> str:
     )
     text = re.sub(r'http://googleusercontent\.com/card_content/\d+\n?', '', text)
     text = re.sub(r'<tool_output\b[^>]*>.*?</tool_output>\s*', '', text, flags=re.DOTALL)
+    text = _format_elicitations(text)
     return text.strip() if strip else text
 
 

@@ -40,6 +40,19 @@ class CustomModelAndEffortTests(unittest.TestCase):
         raw = '<tool_output id="call_1">\nsecret file\n</tool_output>\n\nHere is the answer.'
         self.assertEqual(clean_text(raw), "Here is the answer.")
 
+    def test_clean_text_formats_elicitations_group_as_markdown(self):
+        raw = (
+            'Done.\n\n'
+            '<ElicitationsGroup message="Chọn hướng đi:">\n'
+            '  <Elicitation label="Phương án A" query="Làm A"/>\n'
+            '  <Elicitation label="Phương án B" query="Làm B"/>\n'
+            '</ElicitationsGroup>'
+        )
+        self.assertEqual(
+            clean_text(raw),
+            "Done.\n\n**Chọn hướng đi:**\n- Phương án A\n- Phương án B",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

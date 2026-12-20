@@ -450,6 +450,22 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
             raise
 
 
+def _format_elicitations(text: str) -> str:
+    def _repl(match):
+        header_attrs = match.group(1) or ""
+        body = match.group(2) or ""
+        msg_m = re.search(r'message=["\']([^"\']+)["\']', header_attrs)
+        lines = []
+        if msg_m:
+            lines.append(f"**{msg_m.group(1).strip()}**")
+        for tag in re.findall(r'<Elicitation\b([^>]*)/?>', body):
+            lbl_m = re.search(r'label=["\']([^"\']+)["\']', tag)
+            if lbl_m:
+                lines.append(f"- {lbl_m.group(1).strip()}")
+        return ("\n".join(lines) + "\n") if lines else ""
+    return re.sub(r'<ElicitationsGroup\b([^>]*)>(.*?)</ElicitationsGroup>\s*', _repl, text, flags=re.DOTALL)
+
+
 def clean_gemini_text(text: str, strip: bool = True) -> str:
     """Remove internal code execution artifacts."""
     text = re.sub(
@@ -457,6 +473,7 @@ def clean_gemini_text(text: str, strip: bool = True) -> str:
         '', text, flags=re.DOTALL
     )
     text = re.sub(r'<tool_output\b[^>]*>.*?</tool_output>\s*', '', text, flags=re.DOTALL)
+    text = _format_elicitations(text)
     return text.strip() if strip else text
 
 
