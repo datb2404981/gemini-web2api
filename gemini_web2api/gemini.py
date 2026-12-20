@@ -158,6 +158,11 @@ def _get_url() -> str:
 
 
 _FOLLOWUP_RE = re.compile(r'<FollowUp\b(?:"[^"]*"|\'[^\']*\'|[^>"\'])*(?:/>|>.*?</FollowUp>)', re.DOTALL)
+_WORKSPACE_ERR_RE = re.compile(
+    r"\s*I can['’]t use (?:Google Drive|Google Workspace|Workspace|Gmail|Google Docs) "
+    r"because required Gmail settings are off\.\s*Turn on these settings to continue\.\s*",
+    re.IGNORECASE,
+)
 
 
 def _format_elicitations(text: str) -> str:
@@ -184,6 +189,7 @@ def clean_text(text: str, strip: bool = True) -> str:
     text = re.sub(r'http://googleusercontent\.com/card_content/\d+\n?', '', text)
     text = re.sub(r'<tool_output\b[^>]*>.*?</tool_output>\s*', '', text, flags=re.DOTALL)
     text = _FOLLOWUP_RE.sub('', text)
+    text = _WORKSPACE_ERR_RE.sub('', text)
     text = _format_elicitations(text)
     return text.strip() if strip else text
 

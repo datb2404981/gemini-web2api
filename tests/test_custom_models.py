@@ -130,6 +130,24 @@ class CustomModelAndEffortTests(unittest.TestCase):
             self.assertEqual(calls[0]["function"]["name"], "Edit")
             self.assertIn("line1\\nline2", calls[0]["function"]["arguments"])
 
+    def test_clean_text_strips_workspace_gmail_error(self):
+        for target in ("Google Drive", "Workspace"):
+            raw = f"Done.\n\nI can't use {target} because required Gmail settings are off. Turn on these settings to continue."
+            self.assertEqual(clean_text(raw), "Done.")
+            self.assertEqual(_GW.clean_gemini_text(raw), "Done.")
+
+    def test_stream_tag_filter_strips_workspace_error_and_preserves_normal_text(self):
+        out_text = []
+        flt = _GW._StreamTagFilter(on_text=out_text.append)
+        sample = (
+            "I can't use that library.\n"
+            "I can't use Google Drive because required Gmail settings are off. Turn on these settings to continue."
+        )
+        for i in range(0, len(sample), 5):
+            flt.feed(sample[i:i + 5])
+        flt.flush()
+        self.assertEqual("".join(out_text), "I can't use that library.\n")
+
 
 if __name__ == "__main__":
     unittest.main()

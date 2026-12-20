@@ -452,6 +452,11 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
 
 _FOLLOWUP_RE = re.compile(r'<FollowUp\b(?:"[^"]*"|\'[^\']*\'|[^>"\'])*(?:/>|>.*?</FollowUp>)', re.DOTALL)
 _ELICITATIONS_RE = re.compile(r'<ElicitationsGroup\b[^>]*>.*?</ElicitationsGroup>\s*', re.DOTALL)
+_WORKSPACE_ERR_RE = re.compile(
+    r"\s*I can['’]t use (?:Google Drive|Google Workspace|Workspace|Gmail|Google Docs) "
+    r"because required Gmail settings are off\.\s*Turn on these settings to continue\.\s*",
+    re.IGNORECASE,
+)
 
 
 def _format_elicitations(text: str) -> str:
@@ -507,6 +512,7 @@ def clean_gemini_text(text: str, strip: bool = True, format_elicitations: bool =
     )
     text = re.sub(r'<tool_output\b[^>]*>.*?</tool_output>\s*', '', text, flags=re.DOTALL)
     text = _FOLLOWUP_RE.sub('', text)
+    text = _WORKSPACE_ERR_RE.sub('', text)
     if format_elicitations:
         text = _format_elicitations(text)
     return text.strip() if strip else text
@@ -519,6 +525,8 @@ class _StreamTagFilter:
         ("<FollowUp", "followup"),
         ("<tool_output", "tool_output"),
         ("<ElicitationsGroup", "elicitation"),
+        ("I can't use ", "workspace_err"),
+        ("I can’t use ", "workspace_err"),
     )
 
     def __init__(self, on_text, on_elicitation=None):
@@ -574,6 +582,23 @@ class _StreamTagFilter:
                     break
                 else:
                     break
+            elif self._mode == "workspace_err":
+                m = _WORKSPACE_ERR_RE.match(self._buf)
+                if m:
+                    self._buf = self._buf[m.end():].lstrip("\r\n")
+                    self._mode = None
+                elif "\n" in self._buf and "Gmail settings" not in self._buf:
+                    nl = self._buf.find("\n") + 1
+                    self._on_text(self._buf[:nl])
+                    self._buf = self._buf[nl:]
+                    self._mode = None
+                elif len(self._buf) > 180:
+                    self._on_text(self._buf)
+                    self._buf = ""
+                    self._mode = None
+                    break
+                else:
+                    break
             else:
                 end_idx = self._buf.find("</ElicitationsGroup>")
                 if end_idx != -1:
@@ -601,6 +626,10 @@ class _StreamTagFilter:
                 self._on_text(self._buf)
             elif self._mode == "elicitation":
                 self._on_text(_format_elicitations(self._buf))
+            elif self._mode == "workspace_err":
+                cleaned = _WORKSPACE_ERR_RE.sub("", self._buf)
+                if cleaned:
+                    self._on_text(cleaned)
         self._buf = ""
         self._mode = None
 
