@@ -164,6 +164,9 @@ def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> 
         else:
             parts.append(content if content else "")
 
+    if any(m.get("role") == "tool" for m in messages):
+        parts.append("[Instruction]: Answer directly and never repeat or echo `[Tool result for ...]` blocks in your reply.")
+
     prompt = "\n\n".join(p for p in parts if p)
     return prompt, images
 

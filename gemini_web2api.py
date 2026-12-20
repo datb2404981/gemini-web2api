@@ -72,6 +72,22 @@ CONFIG = dict(DEFAULT_CONFIG)
 #   1=FAST, 2=THINKING, 3=PRO, 4=AUTO, 5=FAST_DYNAMIC_THINKING, 6=FLASH_LITE
 
 MODELS = {
+    "gemini-helium": {
+        "mode": 1, "think": 3,
+        "desc": "Everyday help (Helium, Low thinking)",
+    },
+    "gemini-neon": {
+        "mode": 2, "think": 1,
+        "desc": "Deeper analysis (Neon, High thinking)",
+    },
+    "gemini-hydrogen": {
+        "mode": 2, "think": 1,
+        "desc": "Alias for Thinking mode (mode=2, High thinking)",
+    },
+    "gemini-carbon": {
+        "mode": 3, "think": 1,
+        "desc": "Alias for Pro / Carbon mode (mode=3, requires Carbon access)",
+    },
     "gemini-4-hydrogen": {
         "mode": 3, "think": 4,
         "desc": "Alias for Pro mode (requires Pro cookie)",
@@ -529,10 +545,55 @@ def image_from_part(part: dict):
     return None
 
 
+def _compact_schema(schema):
+    """Strip verbose metadata from JSON schema while preserving parameter names and types."""
+    if not isinstance(schema, dict):
+        return schema
+    drop_keys = {"description", "title", "$schema", "additionalProperties", "examples", "default"}
+    out = {}
+    for k, v in schema.items():
+        if k in drop_keys:
+            continue
+        if k == "properties" and isinstance(v, dict):
+            out[k] = {pk: _compact_schema(pv) for pk, pv in v.items()}
+        elif k == "items" and isinstance(v, dict):
+            out[k] = _compact_schema(v)
+        else:
+            out[k] = v
+    return out
+
+
+def _serialize_tools(tool_defs: list) -> str:
+    """Serialize tool definitions, compacting schemas before ever dropping parameters."""
+    tools_json = json.dumps(tool_defs, separators=(",", ":"))
+    if len(tools_json) <= 16000:
+        return tools_json
+
+    compact_defs = [
+        {
+            "name": t["name"],
+            "description": (t["description"] or "")[:140],
+            "parameters": _compact_schema(t["parameters"]),
+        }
+        for t in tool_defs
+    ]
+    tools_json = json.dumps(compact_defs, separators=(",", ":"))
+    if len(tools_json) <= PROMPT_MAX_BYTES * 3 // 4:
+        log(f"Compacted schemas for {len(tool_defs)} tools ({len(tools_json)} bytes)")
+        return tools_json
+
+    slim_defs = [{"name": t["name"], "description": (t["description"] or "")[:100]} for t in tool_defs]
+    tools_json = json.dumps(slim_defs, separators=(",", ":"))
+    log(f"Tools block too large ({len(tool_defs)} tools), stripped parameters")
+    return tools_json
+
+
 def messages_to_prompt(messages: list, tools: list = None) -> tuple:
     """Convert OpenAI messages to (prompt_str, images_list)."""
-    parts = []
+    system_parts = []
+    conv_parts = []
     images = []
+    tools_block = None
     if tools:
         tool_defs = []
         for tool in tools:
@@ -543,17 +604,15 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
                 "parameters": fn.get("parameters", tool.get("parameters", {})),
             })
         if tool_defs:
-            tools_json = json.dumps(tool_defs, separators=(",", ":"))
-            if len(tools_json) > PROMPT_MAX_BYTES // 2:
-                slim_defs = [{"name": t["name"], "description": t["description"]} for t in tool_defs]
-                tools_json = json.dumps(slim_defs, separators=(",", ":"))
-                log(f"Tools block too large ({len(tool_defs)} tools), stripped parameters")
-            parts.append(
-                "[System instruction]: You have access to tools. "
-                "To call a tool, respond with:\n"
-                '```tool_call\n{"name": "func_name", "arguments": {...}}\n```\n'
-                "Only use tool_call blocks when needed.\n\n"
-                f"Available tools:\n{tools_json}"
+            tools_json = _serialize_tools(tool_defs)
+            tools_block = (
+                "IMPORTANT — TEXT-BASED TOOL PROTOCOL:\n"
+                "Do NOT invoke Gemini's native/built-in function-calling or `tool_code` runtime (native calls will fail with INVALID_ARGUMENT). "
+                "Instead, write PLAIN TEXT Markdown fenced code blocks with language `tool_call` in your normal reply; "
+                "the external orchestrator parses those text blocks, executes them, and sends `[Tool result for ...]` in the next turn.\n\n"
+                "Format (plain Markdown text):\n"
+                '```tool_call\n{"name": "func_name", "arguments": {...}}\n```\n\n'
+                f"Schemas:\n{tools_json}"
             )
     for msg in messages:
         role = msg.get("role", "user")
@@ -570,7 +629,8 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
                         text_parts.append("[Image attached]")
             content = " ".join(text_parts)
         if role == "system":
-            parts.append(f"[System instruction]: {content}")
+            if content:
+                system_parts.append(f"[System instruction]: {content}")
         elif role == "assistant":
             if msg.get("tool_calls"):
                 tc_strs = []
@@ -580,13 +640,25 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
                         f'```tool_call\n{{"name": "{fn.get("name")}", '
                         f'"arguments": {fn.get("arguments", "{}")}}}\n```'
                     )
-                parts.append(f"[Assistant]: {content or ''}\n" + "\n".join(tc_strs))
+                conv_parts.append(f"[Assistant]: {content or ''}\n" + "\n".join(tc_strs))
             else:
-                parts.append(f"[Assistant]: {content}")
+                conv_parts.append(f"[Assistant]: {content}")
         elif role == "tool":
-            parts.append(f"[Tool result for {msg.get('name', '')}]: {content}")
+            tool_label = msg.get("name") or msg.get("tool_call_id") or "tool"
+            conv_parts.append(f"[Tool result for {tool_label}]: {content}")
         else:
-            parts.append(content if content else "")
+            if content:
+                conv_parts.append(content)
+    parts = list(system_parts)
+    if tools_block:
+        parts.append(tools_block)
+    parts.extend(conv_parts)
+    if tools_block:
+        parts.append(
+            "[Orchestrator]: Emit PLAIN TEXT ```tool_call blocks only (never native tool_code/function calls, which fail with INVALID_ARGUMENT). "
+            "Never claim tools/files/Linear are unavailable; output ```tool_call blocks for any needed tools from Schemas above. "
+            "Never repeat or echo [Tool result for ...] blocks in your reply."
+        )
     return "\n\n".join(p for p in parts if p), images
 
 
@@ -628,19 +700,141 @@ def google_contents_to_prompt(req: dict) -> tuple:
     return "\n\n".join(part for part in parts if part), images
 
 
+ANTHROPIC_MODELS = [
+    ("claude-opus-5-5", "Claude Opus 5.5", "gemini-carbon"),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5", "gemini-neon"),
+    ("claude-haiku-5-5", "Claude Haiku 5.5", "gemini-helium"),
+]
+ANTHROPIC_MODEL_MAP = {
+    **{aid: gmodel for aid, _, gmodel in ANTHROPIC_MODELS},
+    "claude-fable-5-2": "gemini-4-hydrogen-thinking",
+    "claude-opus-4-6": "gemini-4-hydrogen-thinking",
+    "claude-sonnet-4-6": "gemini-4-hydrogen",
+    "claude-haiku-4-5-20251001": "gemini-4-neon",
+    "claude-opus-4-5-hydrogen-thinking": "gemini-4-hydrogen-thinking",
+    "claude-sonnet-4-5-hydrogen": "gemini-4-hydrogen",
+    "claude-sonnet-4-5-20250929": "gemini-3.7-flash",
+    "claude-haiku-4-5-neon": "gemini-4-neon",
+}
+
+
+_FOLLOWUP_RE = re.compile(r'<FollowUp\b(?:"[^"]*"|\'[^\']*\'|[^>"\'])*(?:/>|>.*?</FollowUp>)', re.DOTALL)
+
+
+def anthropic_to_openai(req: dict) -> tuple:
+    """Convert Anthropic Messages API request to (openai_messages, openai_tools)."""
+    messages = []
+
+    system = req.get("system")
+    if isinstance(system, str) and system:
+        messages.append({"role": "system", "content": system})
+    elif isinstance(system, list):
+        sys_text = "\n".join(
+            blk.get("text", "") for blk in system
+            if isinstance(blk, dict) and blk.get("type") == "text" and blk.get("text")
+        )
+        if sys_text:
+            messages.append({"role": "system", "content": sys_text})
+
+    for msg in req.get("messages", []):
+        role = msg.get("role", "user")
+        content = msg.get("content", "")
+        if isinstance(content, str):
+            messages.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            continue
+
+        if role == "assistant":
+            text_parts = []
+            tc_list = []
+            for blk in content:
+                if not isinstance(blk, dict):
+                    continue
+                btype = blk.get("type")
+                if btype == "text" and blk.get("text"):
+                    text_parts.append(blk["text"])
+                elif btype == "tool_use":
+                    tc_list.append({
+                        "id": blk.get("id") or f"call_{uuid.uuid4().hex[:8]}",
+                        "type": "function",
+                        "function": {
+                            "name": blk.get("name", ""),
+                            "arguments": json.dumps(blk.get("input", {}), ensure_ascii=False),
+                        },
+                    })
+            m = {"role": "assistant", "content": "\n".join(text_parts) if text_parts else None}
+            if tc_list:
+                m["tool_calls"] = tc_list
+            messages.append(m)
+        else:
+            user_parts = []
+            for blk in content:
+                if not isinstance(blk, dict):
+                    continue
+                btype = blk.get("type")
+                if btype == "tool_result":
+                    raw_res = blk.get("content", "")
+                    if isinstance(raw_res, list):
+                        res_text = "\n".join(
+                            r.get("text", "") for r in raw_res
+                            if isinstance(r, dict) and r.get("type") == "text"
+                        )
+                    else:
+                        res_text = str(raw_res) if raw_res is not None else ""
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": blk.get("tool_use_id", ""),
+                        "content": res_text,
+                    })
+                elif btype == "text":
+                    user_parts.append({"type": "text", "text": blk.get("text", "")})
+                elif btype == "image":
+                    src = blk.get("source") or {}
+                    if src.get("type") == "base64" and src.get("data"):
+                        mt = src.get("media_type", "image/png")
+                        user_parts.append({
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mt};base64,{src['data']}"},
+                        })
+                    elif src.get("type") == "url" and src.get("url"):
+                        user_parts.append({
+                            "type": "image_url",
+                            "image_url": {"url": src["url"]},
+                        })
+            if user_parts:
+                messages.append({"role": "user", "content": user_parts})
+
+    openai_tools = []
+    for t in req.get("tools") or []:
+        if isinstance(t, dict) and t.get("name"):
+            openai_tools.append({
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t.get("description", ""),
+                    "parameters": t.get("input_schema", {}),
+                },
+            })
+
+    return messages, (openai_tools or None)
+
+
 def parse_tool_calls(text: str) -> tuple:
     """Extract tool_call blocks. Returns (clean_text, tool_calls_list)."""
     tool_calls = []
-    pattern = r'```tool_call\s*\n(.*?)\n```'
+    pattern = r'```tool_call\s*\r?\n(.*?)\r?\n\s*```'
     for match in re.findall(pattern, text, re.DOTALL):
         try:
             data = json.loads(match.strip())
+            args = data.get("arguments", {})
+            args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
             tool_calls.append({
                 "id": f"call_{uuid.uuid4().hex[:8]}",
                 "type": "function",
                 "function": {
                     "name": data["name"],
-                    "arguments": json.dumps(data.get("arguments", {}), ensure_ascii=False),
+                    "arguments": args_str,
                 },
             })
         except (json.JSONDecodeError, KeyError):
@@ -693,18 +887,41 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
-            if self.path.startswith("/v1") and not self._authorized():
+            path = self.path.split("?", 1)[0]
+            if path.startswith("/v1") and not self._authorized():
                 self.send_json({"error": {"message": "invalid api key"}}, 401)
                 return
-            if self.path == "/v1/models":
-                self.send_json({"object": "list", "data": [
-                    {"id": n, "object": "model", "created": 1700000000,
-                     "owned_by": "google", "description": c["desc"]}
-                    for n, c in MODELS.items()
-                ]})
-            elif self.path.startswith("/v1beta/models"):
+            if path == "/v1/models":
+                is_anthropic = bool(self.headers.get("anthropic-version")) or ("limit=" in self.path)
+                if is_anthropic:
+                    data = [
+                        {
+                            "id": aid,
+                            "type": "model",
+                            "display_name": display,
+                            "created_at": "2026-02-01T00:00:00Z",
+                            "object": "model",
+                            "created": 1700000000,
+                            "owned_by": "anthropic",
+                        }
+                        for aid, display, _ in ANTHROPIC_MODELS
+                    ]
+                    self.send_json({
+                        "object": "list",
+                        "data": data,
+                        "has_more": False,
+                        "first_id": data[0]["id"],
+                        "last_id": data[-1]["id"],
+                    })
+                else:
+                    self.send_json({"object": "list", "data": [
+                        {"id": n, "object": "model", "created": 1700000000,
+                         "owned_by": "google", "description": c["desc"]}
+                        for n, c in MODELS.items()
+                    ]})
+            elif path.startswith("/v1beta/models"):
                 self._handle_google_models_list()
-            elif self.path == "/":
+            elif path == "/":
                 self.send_json({"status": "ok", "version": __version__,
                                 "models": list(MODELS.keys())})
             else:
@@ -716,17 +933,28 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            if self.path.startswith("/v1") and not self._authorized():
-                self.send_json({"error": {"message": "invalid api key"}}, 401)
+            path = self.path.split("?", 1)[0]
+            if path.startswith("/v1") and not self._authorized():
+                if path.startswith("/v1/messages"):
+                    self.send_json({
+                        "type": "error",
+                        "error": {"type": "authentication_error", "message": "invalid api key"},
+                    }, 401)
+                else:
+                    self.send_json({"error": {"message": "invalid api key"}}, 401)
                 return
             body = self._read_request_body()
-            if self.path == "/v1/chat/completions":
+            if path == "/v1/chat/completions":
                 self.handle_chat(body)
-            elif self.path == "/v1/responses":
+            elif path == "/v1/responses":
                 self.handle_responses(body)
-            elif ":streamGenerateContent" in self.path:
+            elif path == "/v1/messages":
+                self.handle_messages(body)
+            elif path == "/v1/messages/count_tokens":
+                self.handle_messages_count_tokens(body)
+            elif ":streamGenerateContent" in path:
                 self._handle_google_generate(body, stream=True)
-            elif ":generateContent" in self.path:
+            elif ":generateContent" in path:
                 self._handle_google_generate(body, stream=False)
             else:
                 self.send_json({"error": "not found"}, 404)
@@ -855,15 +1083,25 @@ class GeminiHandler(BaseHTTPRequestHandler):
         finish = "tool_calls" if tool_calls else "stop"
 
         if stream:
-            # Stream mode with tools: send as single chunk (need full parse for tool_calls)
+            # Stream mode with tools: send OpenAI-compatible SSE chunks (with index on delta.tool_calls)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
+            delta = {"role": "assistant"}
+            if text:
+                delta["content"] = text
+            if tool_calls:
+                delta["tool_calls"] = [
+                    {"index": idx, **tc} for idx, tc in enumerate(tool_calls)
+                ]
             chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                     "model": model_name, "choices": [{"index": 0, "delta": msg, "finish_reason": finish}]}
+                     "model": model_name, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
             self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+            done_chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                          "model": model_name, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}
+            self.wfile.write(f"data: {json.dumps(done_chunk)}\n\n".encode())
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         else:
@@ -991,6 +1229,324 @@ class GeminiHandler(BaseHTTPRequestHandler):
             self.send_json({"id": rid, "object": "response", "created_at": int(time.time()), "status": "completed",
                             "model": model_name, "output": output,
                             "usage": {"input_tokens": len(prompt)//4, "output_tokens": len(text)//4, "total_tokens": (len(prompt)+len(text))//4}})
+
+    # ─── Anthropic Messages API ──────────────────────────────────────────────
+
+    def _send_anthropic_error(self, err_type: str, message: str, status: int):
+        self.send_json({"type": "error", "error": {"type": err_type, "message": message}}, status)
+
+    def handle_messages_count_tokens(self, body: bytes):
+        req = json.loads(body)
+        messages, tools = anthropic_to_openai(req)
+        prompt, _ = messages_to_prompt(messages, tools)
+        self.send_json({"input_tokens": max(1, len(prompt) // 4)})
+
+    def handle_messages(self, body: bytes):
+        """Anthropic Messages API (/v1/messages) with SSE streaming and tool support."""
+        req = json.loads(body)
+        requested_model = req.get("model") or CONFIG["default_model"]
+        target_model = ANTHROPIC_MODEL_MAP.get(requested_model, requested_model)
+        effort = (req.get("output_config") or {}).get("effort") or req.get("effort")
+        if not effort and isinstance(req.get("thinking"), dict):
+            t_type = req["thinking"].get("type")
+            if t_type == "disabled":
+                effort = "off"
+            elif t_type in ("enabled", "adaptive"):
+                budget = req["thinking"].get("budget_tokens")
+                if isinstance(budget, int):
+                    effort = "low" if budget <= 2048 else ("medium" if budget <= 8192 else "high")
+                else:
+                    effort = "high"
+        model_name, model_id, think_mode, err = self._resolve_model(target_model, reasoning_effort=effort)
+        if err:
+            model_name, model_id, think_mode, _ = self._resolve_model(CONFIG["default_model"], reasoning_effort=effort)
+            log(f"Anthropic model fallback: {requested_model} -> {model_name}")
+
+        messages, tools = anthropic_to_openai(req)
+        prompt, images = messages_to_prompt(messages, tools)
+        if not prompt.strip():
+            self._send_anthropic_error("invalid_request_error", "empty prompt", 400)
+            return
+
+        try:
+            file_refs = upload_images(images)
+        except RuntimeError as e:
+            self._send_anthropic_error("api_error", f"upstream error: {e}", 502)
+            return
+
+        msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+        input_tokens = max(1, len(prompt) // 4)
+        stream = bool(req.get("stream", False))
+
+        def emit_sse(event_name: str, payload: dict):
+            self.wfile.write(
+                f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
+            )
+            self.wfile.flush()
+
+        def start_sse():
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            emit_sse("message_start", {
+                "type": "message_start",
+                "message": {
+                    "id": msg_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "model": requested_model,
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+                },
+            })
+
+        if stream:
+            try:
+                start_sse()
+                block_idx = 0
+                text_block_open = False
+                emitted_any = False
+                emitted_tools = 0
+                out_chars = 0
+
+                def ensure_text_open():
+                    nonlocal text_block_open, emitted_any
+                    if not text_block_open:
+                        emit_sse("content_block_start", {
+                            "type": "content_block_start",
+                            "index": block_idx,
+                            "content_block": {"type": "text", "text": ""},
+                        })
+                        text_block_open = True
+                        emitted_any = True
+
+                def close_text_if_open():
+                    nonlocal text_block_open, block_idx
+                    if text_block_open:
+                        emit_sse("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                        block_idx += 1
+                        text_block_open = False
+
+                def emit_raw_text(s: str):
+                    nonlocal out_chars
+                    if not s:
+                        return
+                    ensure_text_open()
+                    out_chars += len(s)
+                    emit_sse("content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": block_idx,
+                        "delta": {"type": "text_delta", "text": s},
+                    })
+
+                FU_OPEN = "<FollowUp"
+                fu_buf = ""
+                in_followup = False
+
+                def emit_text(s: str):
+                    nonlocal fu_buf, in_followup
+                    if not s:
+                        return
+                    fu_buf += s
+                    while fu_buf:
+                        if not in_followup:
+                            idx = fu_buf.find(FU_OPEN)
+                            if idx != -1:
+                                emit_raw_text(fu_buf[:idx])
+                                fu_buf = fu_buf[idx:]
+                                in_followup = True
+                            else:
+                                hold = 0
+                                for k in range(min(len(fu_buf), len(FU_OPEN) - 1), 0, -1):
+                                    if fu_buf.endswith(FU_OPEN[:k]):
+                                        hold = k
+                                        break
+                                safe = fu_buf[:-hold] if hold else fu_buf
+                                emit_raw_text(safe)
+                                fu_buf = fu_buf[len(safe):]
+                                break
+                        else:
+                            m = _FOLLOWUP_RE.match(fu_buf)
+                            if m:
+                                fu_buf = fu_buf[m.end():].lstrip("\r\n")
+                                in_followup = False
+                            elif len(fu_buf) > 2048:
+                                fu_buf = ""
+                                in_followup = False
+                                break
+                            else:
+                                break
+
+                def flush_followup():
+                    nonlocal fu_buf, in_followup
+                    if fu_buf and not in_followup:
+                        emit_raw_text(fu_buf)
+                    fu_buf = ""
+                    in_followup = False
+
+                def emit_tool_use(name: str, args_obj: dict):
+                    nonlocal block_idx, emitted_tools, emitted_any, out_chars
+                    flush_followup()
+                    close_text_if_open()
+                    tid = f"call_{uuid.uuid4().hex[:8]}"
+                    args_json = json.dumps(args_obj, ensure_ascii=False)
+                    out_chars += len(args_json)
+                    emit_sse("content_block_start", {
+                        "type": "content_block_start",
+                        "index": block_idx,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": tid,
+                            "name": name,
+                            "input": {},
+                        },
+                    })
+                    emit_sse("content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": block_idx,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": args_json,
+                        },
+                    })
+                    emit_sse("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                    block_idx += 1
+                    emitted_tools += 1
+                    emitted_any = True
+
+                if not tools:
+                    for delta_text in gemini_stream_generate_iter(prompt, model_id, think_mode, file_refs):
+                        emit_text(delta_text)
+                else:
+                    MARKER = "```tool_call"
+                    pending = ""
+                    in_tool_block = False
+                    for delta_text in gemini_stream_generate_iter(prompt, model_id, think_mode, file_refs):
+                        pending += delta_text
+                        while pending:
+                            if not in_tool_block:
+                                idx = pending.find(MARKER)
+                                if idx != -1:
+                                    emit_text(pending[:idx])
+                                    pending = pending[idx:]
+                                    in_tool_block = True
+                                else:
+                                    hold = 0
+                                    for k in range(min(len(pending), len(MARKER) - 1), 0, -1):
+                                        if pending.endswith(MARKER[:k]):
+                                            hold = k
+                                            break
+                                    safe = pending[:-hold] if hold else pending
+                                    emit_text(safe)
+                                    pending = pending[len(safe):]
+                                    break
+                            else:
+                                nl = pending.find("\n")
+                                if nl == -1:
+                                    break
+                                if pending[len(MARKER):nl].strip() != "":
+                                    in_tool_block = False
+                                    emit_text(pending[:nl + 1])
+                                    pending = pending[nl + 1:]
+                                    continue
+                                end_idx = pending.find("```", nl + 1)
+                                if end_idx == -1:
+                                    break
+                                raw_block = pending[nl + 1:end_idx].strip()
+                                pending = pending[end_idx + 3:]
+                                if pending.startswith("\r\n"):
+                                    pending = pending[2:]
+                                elif pending.startswith("\n"):
+                                    pending = pending[1:]
+                                in_tool_block = False
+                                try:
+                                    data = json.loads(raw_block)
+                                    if isinstance(data, dict) and data.get("name"):
+                                        args = data.get("arguments", {})
+                                        if isinstance(args, str):
+                                            try:
+                                                args = json.loads(args)
+                                            except (json.JSONDecodeError, TypeError):
+                                                args = {}
+                                        if not isinstance(args, dict):
+                                            args = {}
+                                        emit_tool_use(data["name"], args)
+                                    else:
+                                        emit_text(f"{MARKER}\n{raw_block}\n```")
+                                except (json.JSONDecodeError, TypeError):
+                                    emit_text(f"{MARKER}\n{raw_block}\n```")
+                    if pending:
+                        emit_text(pending)
+
+                flush_followup()
+                close_text_if_open()
+                if not emitted_any:
+                    ensure_text_open()
+                    flush_followup()
+                close_text_if_open()
+                stop_reason = "tool_use" if emitted_tools else "end_turn"
+                emit_sse("message_delta", {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                    "usage": {"output_tokens": max(1, out_chars // 4)},
+                })
+                emit_sse("message_stop", {"type": "message_stop"})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                log(f"Anthropic stream error: {e}")
+            return
+
+        try:
+            text, tool_calls = self._call_gemini(prompt, model_id, think_mode, tools, file_refs)
+        except Exception as e:
+            self._send_anthropic_error("api_error", f"upstream error: {e}", 502)
+            return
+
+        if text:
+            text = _FOLLOWUP_RE.sub("", text).strip()
+
+        content_blocks = []
+        if text:
+            content_blocks.append({"type": "text", "text": text})
+        if tool_calls:
+            for tc in tool_calls:
+                try:
+                    parsed_input = json.loads(tc["function"]["arguments"])
+                    if not isinstance(parsed_input, dict):
+                        parsed_input = {}
+                except (json.JSONDecodeError, TypeError):
+                    parsed_input = {}
+                content_blocks.append({
+                    "type": "tool_use",
+                    "id": tc["id"],
+                    "name": tc["function"]["name"],
+                    "input": parsed_input,
+                })
+        if not content_blocks:
+            content_blocks.append({"type": "text", "text": ""})
+
+        stop_reason = "tool_use" if tool_calls else "end_turn"
+        output_tokens = max(
+            1,
+            (len(text) + sum(len(tc["function"]["arguments"]) for tc in (tool_calls or []))) // 4,
+        )
+
+        self.send_json({
+            "id": msg_id,
+            "type": "message",
+            "role": "assistant",
+            "content": content_blocks,
+            "model": requested_model,
+            "stop_reason": stop_reason,
+            "stop_sequence": None,
+            "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
+        })
 
 
     # ─── Google Native API (Gemini CLI compatible) ────────────────────────────
