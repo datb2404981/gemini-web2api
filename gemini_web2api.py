@@ -910,6 +910,161 @@ def _unalias_tool_call(name: str, args_obj, aliases: dict) -> tuple:
     return real_name, args_obj
 
 
+_FUNCTIONGEMMA_MODEL = "mlx-community/functiongemma-270m-it-8bit"
+_FG_LOCK = threading.Lock()
+_FG_STATE = {"model": None, "tokenizer": None, "last_used": 0.0, "available": None}
+_FG_IDLE_UNLOAD_SEC = 180
+_FG_CALL_RE = re.compile(r"<start_function_call>call:([^\{]+)\{(.*?)\}<end_function_call>", re.DOTALL)
+_FG_ARG_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:<escape>(.*?)<escape>|\"([^\"]*)\"|([^,}]+))", re.DOTALL)
+_FG_TRIGGER_RE = re.compile(
+    r"(docs\.google\.com|drive\.google\.com|\bgdrive\b|\bgsheets?\b|\bgdocs?\b|\bgmail\b|"
+    r"google\s+drive|google\s+sheets?|google\s+docs?|google\s+spreadsheet|spreadsheet|"
+    r"loaded tool:\s*[^\s]*(?:gdrive|gsheet|gdoc|gmail|google))",
+    re.IGNORECASE,
+)
+
+
+def _extract_msg_text(msg: dict) -> str:
+    content = msg.get("content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(
+            c.get("text", "") for c in content
+            if isinstance(c, dict) and c.get("type") in ("text", "input_text", "output_text")
+        )
+    return ""
+
+
+def _parse_functiongemma_calls(text: str) -> list:
+    """Parse FunctionGemma `<start_function_call>call:name{k:<escape>v<escape>}<end_function_call>`."""
+    calls = []
+    for m in _FG_CALL_RE.finditer(text or ""):
+        name = m.group(1).strip()
+        raw_args = m.group(2).strip()
+        args = {}
+        for am in _FG_ARG_RE.finditer(raw_args):
+            k = am.group(1)
+            if am.group(2) is not None:
+                args[k] = am.group(2)
+            elif am.group(3) is not None:
+                args[k] = am.group(3)
+            else:
+                val = am.group(4).strip()
+                if val.lower() == "true":
+                    args[k] = True
+                elif val.lower() == "false":
+                    args[k] = False
+                elif re.fullmatch(r"-?\d+", val):
+                    args[k] = int(val)
+                else:
+                    args[k] = val
+        if name:
+            calls.append((name, args))
+    return calls
+
+
+def _should_delegate_to_functiongemma(messages: list, tools: list) -> bool:
+    """Delegate Google Drive/Sheets/Docs tool-selection turns to local FunctionGemma."""
+    if not messages or not tools:
+        return False
+    g_tools = [
+        t for t in tools
+        if _WORKSPACE_TOOL_TOKEN_RE.search((t.get("function", t) if t.get("type") == "function" else t).get("name", ""))
+    ]
+    if not g_tools:
+        return False
+    last = messages[-1]
+    last_role = last.get("role", "user")
+    last_text = _extract_msg_text(last)
+    if last_role == "user":
+        return bool(_FG_TRIGGER_RE.search(last_text))
+    if last_role == "tool":
+        # After Claude Desktop's ToolSearch loads a Google MCP tool, delegate immediately.
+        if "Loaded tool:" in last_text and _WORKSPACE_TOOL_TOKEN_RE.search(last_text):
+            return True
+    return False
+
+
+def _fg_unload_if_idle():
+    import gc
+    while True:
+        time.sleep(30)
+        with _FG_LOCK:
+            if _FG_STATE["model"] is None:
+                return
+            if time.time() - _FG_STATE["last_used"] >= _FG_IDLE_UNLOAD_SEC:
+                _FG_STATE["model"] = None
+                _FG_STATE["tokenizer"] = None
+                gc.collect()
+                log("FunctionGemma unloaded after idle timeout")
+                return
+
+
+def _run_functiongemma(messages: list, tools: list) -> list:
+    """Invoke local mlx-community/functiongemma-270m-it-8bit for Google MCP tools."""
+    try:
+        from mlx_lm import load as fg_load, generate as fg_generate
+    except Exception:
+        return []
+    g_tools = [
+        t for t in (tools or [])
+        if _WORKSPACE_TOOL_TOKEN_RE.search((t.get("function", t) if t.get("type") == "function" else t).get("name", ""))
+    ]
+    if not g_tools:
+        return []
+    # Find the latest user intent text.
+    user_text = ""
+    for msg in reversed(messages):
+        if msg.get("role") == "user":
+            txt = _extract_msg_text(msg).strip()
+            if txt:
+                user_text = txt
+                break
+    if not user_text:
+        return []
+    # Normalize Google Sheets/Docs/Drive URLs into explicit ID hints for the 270M model.
+    user_text = re.sub(
+        r"https?://docs\.google\.com/spreadsheets/d/([A-Za-z0-9_-]+)[^\s]*",
+        r"spreadsheet with spreadsheetId \1",
+        user_text,
+    )
+    user_text = re.sub(
+        r"https?://docs\.google\.com/document/d/([A-Za-z0-9_-]+)[^\s]*",
+        r"document with fileId \1",
+        user_text,
+    )
+    user_text = re.sub(
+        r"https?://drive\.google\.com/file/d/([A-Za-z0-9_-]+)[^\s]*",
+        r"file with fileId \1",
+        user_text,
+    )
+    with _FG_LOCK:
+        if _FG_STATE["model"] is None:
+            log(f"Loading FunctionGemma ({_FUNCTIONGEMMA_MODEL})...")
+            model, tokenizer = fg_load(_FUNCTIONGEMMA_MODEL)
+            _FG_STATE["model"] = model
+            _FG_STATE["tokenizer"] = tokenizer
+            threading.Thread(target=_fg_unload_if_idle, daemon=True).start()
+        _FG_STATE["last_used"] = time.time()
+        model = _FG_STATE["model"]
+        tokenizer = _FG_STATE["tokenizer"]
+        prompt = tokenizer.apply_chat_template(
+            [{"role": "user", "content": user_text}],
+            tools=g_tools,
+            add_generation_prompt=True,
+            tokenize=False,
+        )
+        out = fg_generate(model, tokenizer, prompt=prompt, max_tokens=200, verbose=False)
+        _FG_STATE["last_used"] = time.time()
+    calls = _parse_functiongemma_calls(out)
+    valid_names = {
+        (t.get("function", t) if t.get("type") == "function" else t).get("name", "")
+        for t in g_tools
+    }
+    return [(n, a) for n, a in calls if n in valid_names]
+
+
 def messages_to_prompt(messages: list, tools: list = None) -> tuple:
     """Convert OpenAI messages to (prompt_str, images_list)."""
     system_parts = []
@@ -1681,6 +1836,74 @@ class GeminiHandler(BaseHTTPRequestHandler):
             (t.get("function", t).get("name") == "AskUserQuestion")
             for t in (tools or [])
         )
+        fg_calls = []
+        if _should_delegate_to_functiongemma(messages, tools):
+            try:
+                fg_calls = _run_functiongemma(messages, tools)
+                if fg_calls:
+                    log(f"FunctionGemma delegated {len(fg_calls)} call(s): {[c[0] for c in fg_calls]}")
+            except Exception as e:
+                log(f"FunctionGemma error (falling back to Gemini Web): {e}")
+                fg_calls = []
+        if fg_calls:
+            msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+            stream = bool(req.get("stream", False))
+            if stream:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+
+                def _fg_sse(event_name: str, payload: dict):
+                    self.wfile.write(
+                        f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
+                    )
+                    self.wfile.flush()
+
+                _fg_sse("message_start", {
+                    "type": "message_start",
+                    "message": {
+                        "id": msg_id, "type": "message", "role": "assistant",
+                        "content": [], "model": requested_model,
+                        "stop_reason": None, "stop_sequence": None,
+                        "usage": {"input_tokens": 1, "output_tokens": 0},
+                    },
+                })
+                out_chars = 0
+                for idx, (fname, fargs) in enumerate(fg_calls):
+                    tid = f"call_{uuid.uuid4().hex[:8]}"
+                    args_json = json.dumps(fargs, ensure_ascii=False)
+                    out_chars += len(args_json)
+                    _fg_sse("content_block_start", {
+                        "type": "content_block_start", "index": idx,
+                        "content_block": {"type": "tool_use", "id": tid, "name": fname, "input": {}},
+                    })
+                    _fg_sse("content_block_delta", {
+                        "type": "content_block_delta", "index": idx,
+                        "delta": {"type": "input_json_delta", "partial_json": args_json},
+                    })
+                    _fg_sse("content_block_stop", {"type": "content_block_stop", "index": idx})
+                _fg_sse("message_delta", {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                    "usage": {"output_tokens": max(1, out_chars // 4)},
+                })
+                _fg_sse("message_stop", {"type": "message_stop"})
+                return
+            content_blocks = [
+                {"type": "tool_use", "id": f"call_{uuid.uuid4().hex[:8]}", "name": fname, "input": fargs}
+                for fname, fargs in fg_calls
+            ]
+            self._send_json({
+                "id": msg_id, "type": "message", "role": "assistant",
+                "content": content_blocks, "model": requested_model,
+                "stop_reason": "tool_use", "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": max(1, len(json.dumps(content_blocks)) // 4)},
+            })
+            return
+
         prompt, images = messages_to_prompt(messages, tools)
         if not prompt.strip():
             self._send_anthropic_error("invalid_request_error", "empty prompt", 400)
