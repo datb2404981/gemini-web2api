@@ -1,5 +1,6 @@
 import unittest
 
+from gemini_web2api.gemini import clean_text
 from gemini_web2api.models import resolve_model
 
 
@@ -34,6 +35,10 @@ class CustomModelAndEffortTests(unittest.TestCase):
         _, _, think, err, _ = resolve_model("gemini-4-hydrogen@think=2", reasoning_effort="xhigh")
         self.assertIsNone(err)
         self.assertEqual(think, 2)
+
+    def test_clean_text_strips_echoed_tool_output_blocks(self):
+        raw = '<tool_output id="call_1">\nsecret file\n</tool_output>\n\nHere is the answer.'
+        self.assertEqual(clean_text(raw), "Here is the answer.")
 
 
 if __name__ == "__main__":

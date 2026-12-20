@@ -163,6 +163,7 @@ def clean_text(text: str, strip: bool = True) -> str:
         '', text, flags=re.DOTALL
     )
     text = re.sub(r'http://googleusercontent\.com/card_content/\d+\n?', '', text)
+    text = re.sub(r'<tool_output\b[^>]*>.*?</tool_output>\s*', '', text, flags=re.DOTALL)
     return text.strip() if strip else text
 
 

@@ -160,12 +160,13 @@ def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> 
             else:
                 parts.append(f"[Assistant]: {content}")
         elif role == "tool":
-            parts.append(f"[Tool result for {msg.get('name', '')}]: {content}")
+            tool_label = msg.get("name") or msg.get("tool_call_id") or "tool"
+            parts.append(f'<tool_output id="{tool_label}">\n{content}\n</tool_output>')
         else:
             parts.append(content if content else "")
 
     if any(m.get("role") == "tool" for m in messages):
-        parts.append("[Instruction]: Answer directly and never repeat or echo `[Tool result for ...]` blocks in your reply.")
+        parts.append("[Instruction]: Answer directly and never repeat or echo <tool_output> blocks in your reply.")
 
     prompt = "\n\n".join(p for p in parts if p)
     return prompt, images

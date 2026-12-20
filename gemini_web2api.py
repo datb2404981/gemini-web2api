@@ -456,6 +456,7 @@ def clean_gemini_text(text: str, strip: bool = True) -> str:
         r'```(?:python|javascript|text)\?code_(?:reference|stdout)&code_event_index=\d+\n.*?```\n?',
         '', text, flags=re.DOTALL
     )
+    text = re.sub(r'<tool_output\b[^>]*>.*?</tool_output>\s*', '', text, flags=re.DOTALL)
     return text.strip() if strip else text
 
 
@@ -645,7 +646,7 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
                 conv_parts.append(f"[Assistant]: {content}")
         elif role == "tool":
             tool_label = msg.get("name") or msg.get("tool_call_id") or "tool"
-            conv_parts.append(f"[Tool result for {tool_label}]: {content}")
+            conv_parts.append(f'<tool_output id="{tool_label}">\n{content}\n</tool_output>')
         else:
             if content:
                 conv_parts.append(content)
@@ -657,7 +658,7 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
         parts.append(
             "[Orchestrator]: Emit PLAIN TEXT ```tool_call blocks only (never native tool_code/function calls, which fail with INVALID_ARGUMENT). "
             "Never claim tools/files/Linear are unavailable; output ```tool_call blocks for any needed tools from Schemas above. "
-            "Never repeat or echo [Tool result for ...] blocks in your reply."
+            "Never repeat or echo <tool_output> blocks in your reply."
         )
     return "\n\n".join(p for p in parts if p), images
 
