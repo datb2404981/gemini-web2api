@@ -810,10 +810,15 @@ def _serialize_tools(tool_defs: list) -> str:
 
 
 def _defang_google_workspace_urls(text: str) -> str:
-    """Replace raw Google Docs/Sheets/Drive URLs with IDs so Gemini Web's Workspace extension doesn't hijack tool turns."""
-    text = re.sub(r'https?://docs\.google\.com/spreadsheets/d/([A-Za-z0-9_-]+)[^\s]*', r'Google Spreadsheet (spreadsheetId: \1)', text)
-    text = re.sub(r'https?://docs\.google\.com/document/d/([A-Za-z0-9_-]+)[^\s]*', r'Google Doc (fileId: \1)', text)
-    text = re.sub(r'https?://drive\.google\.com/file/d/([A-Za-z0-9_-]+)[^\s]*', r'Google Drive file (fileId: \1)', text)
+    """Replace Google Docs/Sheets/Drive URLs and trigger phrases so Gemini Web's Workspace extension doesn't hijack tool turns."""
+    text = re.sub(r'https?://docs\.google\.com/spreadsheets/d/([A-Za-z0-9_-]+)[^\s]*', r'spreadsheet (spreadsheetId: \1)', text)
+    text = re.sub(r'https?://docs\.google\.com/document/d/([A-Za-z0-9_-]+)[^\s]*', r'document (fileId: \1)', text)
+    text = re.sub(r'https?://drive\.google\.com/file/d/([A-Za-z0-9_-]+)[^\s]*', r'cloud file (fileId: \1)', text)
+    text = re.sub(r'\bGoogle\s+Spreadsheets?\b', 'GSheets', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bGoogle\s+Sheets?\b', 'GSheets', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bGoogle\s+Docs?\b', 'GDocs', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bGoogle\s+Drive\b', 'GDrive', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bGoogle\s+Workspace\b', 'GWorkspace', text, flags=re.IGNORECASE)
     return text
 
 

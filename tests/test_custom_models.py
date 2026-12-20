@@ -203,10 +203,12 @@ class CustomModelAndEffortTests(unittest.TestCase):
 
     def test_messages_to_prompt_defangs_google_workspace_urls_when_tools_active(self):
         tools = [{"type": "function", "function": {"name": "gsheets_read", "description": "Read", "parameters": {}}}]
-        msgs = [{"role": "user", "content": "Read https://docs.google.com/spreadsheets/d/11Yf24J--07rS-VnF8uzTMS4-G3ALwBA41eKsduGwPBQ/edit?usp=sharing"}]
+        msgs = [{"role": "user", "content": "Read Google Drive / Google Sheets https://docs.google.com/spreadsheets/d/11Yf24J--07rS-VnF8uzTMS4-G3ALwBA41eKsduGwPBQ/edit?usp=sharing"}]
         prompt, _ = _GW.messages_to_prompt(msgs, tools)
-        self.assertIn("Google Spreadsheet (spreadsheetId: 11Yf24J--07rS-VnF8uzTMS4-G3ALwBA41eKsduGwPBQ)", prompt)
+        self.assertIn("spreadsheet (spreadsheetId: 11Yf24J--07rS-VnF8uzTMS4-G3ALwBA41eKsduGwPBQ)", prompt)
+        self.assertIn("GDrive / GSheets", prompt)
         self.assertNotIn("https://docs.google.com", prompt)
+        self.assertNotIn("Google Drive", prompt)
 
 
 if __name__ == "__main__":
