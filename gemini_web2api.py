@@ -432,7 +432,11 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
                                         for t in part[1]:
                                             if isinstance(t, str) and len(t) > len(prev_text):
                                                 delta = t[len(prev_text):]
-                                                delta = clean_gemini_text(delta, strip=False, format_elicitations=False)
+                                                delta = clean_gemini_text(
+                                                    delta, strip=False,
+                                                    format_elicitations=False,
+                                                    strip_workspace_err=False,
+                                                )
                                                 if delta:
                                                     yield delta
                                                 prev_text = t
@@ -510,7 +514,12 @@ def _parse_elicitations_group(text: str):
     }
 
 
-def clean_gemini_text(text: str, strip: bool = True, format_elicitations: bool = True) -> str:
+def clean_gemini_text(
+    text: str,
+    strip: bool = True,
+    format_elicitations: bool = True,
+    strip_workspace_err: bool = True,
+) -> str:
     """Remove internal code execution artifacts."""
     text = re.sub(
         r'```(?:python|javascript|text)\?code_(?:reference|stdout)&code_event_index=\d+\n.*?```\n?',
@@ -520,7 +529,8 @@ def clean_gemini_text(text: str, strip: bool = True, format_elicitations: bool =
     text = _ORCH_NOTE_RE.sub('', text)
     text = re.sub(r'\[Orchestrator\]:[^\n]*(?:\n(?!\n)[^\n]*)*\n*', '', text)
     text = _FOLLOWUP_RE.sub('', text)
-    text = _WORKSPACE_ERR_RE.sub('', text)
+    if strip_workspace_err:
+        text = _WORKSPACE_ERR_RE.sub('', text)
     if format_elicitations:
         text = _format_elicitations(text)
     return text.strip() if strip else text
@@ -799,6 +809,14 @@ def _serialize_tools(tool_defs: list) -> str:
     return tools_json
 
 
+def _defang_google_workspace_urls(text: str) -> str:
+    """Replace raw Google Docs/Sheets/Drive URLs with IDs so Gemini Web's Workspace extension doesn't hijack tool turns."""
+    text = re.sub(r'https?://docs\.google\.com/spreadsheets/d/([A-Za-z0-9_-]+)[^\s]*', r'Google Spreadsheet (spreadsheetId: \1)', text)
+    text = re.sub(r'https?://docs\.google\.com/document/d/([A-Za-z0-9_-]+)[^\s]*', r'Google Doc (fileId: \1)', text)
+    text = re.sub(r'https?://drive\.google\.com/file/d/([A-Za-z0-9_-]+)[^\s]*', r'Google Drive file (fileId: \1)', text)
+    return text
+
+
 def messages_to_prompt(messages: list, tools: list = None) -> tuple:
     """Convert OpenAI messages to (prompt_str, images_list)."""
     system_parts = []
@@ -857,13 +875,14 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
                     )
                 conv_parts.append(f"[Assistant]: {content or ''}\n" + "\n".join(tc_strs))
             else:
-                conv_parts.append(f"[Assistant]: {content}")
+                text_val = _defang_google_workspace_urls(content) if (tools_block and content) else content
+                conv_parts.append(f"[Assistant]: {text_val}")
         elif role == "tool":
             tool_label = msg.get("name") or msg.get("tool_call_id") or "tool"
             conv_parts.append(f'<tool_output id="{tool_label}">\n{content}\n</tool_output>')
         else:
             if content:
-                conv_parts.append(content)
+                conv_parts.append(_defang_google_workspace_urls(content) if tools_block else content)
     parts = list(system_parts)
     if tools_block:
         parts.append(tools_block)

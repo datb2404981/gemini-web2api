@@ -201,6 +201,13 @@ class CustomModelAndEffortTests(unittest.TestCase):
         self.assertEqual("".join(out2), "Hello world")
         self.assertFalse(flt2.dropped_workspace_err)
 
+    def test_messages_to_prompt_defangs_google_workspace_urls_when_tools_active(self):
+        tools = [{"type": "function", "function": {"name": "gsheets_read", "description": "Read", "parameters": {}}}]
+        msgs = [{"role": "user", "content": "Read https://docs.google.com/spreadsheets/d/11Yf24J--07rS-VnF8uzTMS4-G3ALwBA41eKsduGwPBQ/edit?usp=sharing"}]
+        prompt, _ = _GW.messages_to_prompt(msgs, tools)
+        self.assertIn("Google Spreadsheet (spreadsheetId: 11Yf24J--07rS-VnF8uzTMS4-G3ALwBA41eKsduGwPBQ)", prompt)
+        self.assertNotIn("https://docs.google.com", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
