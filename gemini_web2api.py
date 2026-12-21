@@ -316,7 +316,15 @@ def gemini_stream_generate(prompt: str, model_id: int, think_mode: int, file_ref
                 resp = opener.open(req, timeout=CONFIG["request_timeout_sec"])
             else:
                 resp = urllib.request.urlopen(req, context=ctx, timeout=CONFIG["request_timeout_sec"])
-            return resp.read().decode("utf-8", errors="replace")
+            raw = resp.read().decode("utf-8", errors="replace")
+            if (
+                "I seem to be encountering an error. Can I try something else for you?" in raw
+                and attempt < CONFIG["retry_attempts"] - 1
+            ):
+                log(f"Retry {attempt+1}/{CONFIG['retry_attempts']}: Gemini transient error message")
+                time.sleep(CONFIG["retry_delay_sec"])
+                continue
+            return raw
         except urllib.error.HTTPError as e:
             if e.code == 405 and update_bl_if_needed():
                 reqid = int(time.time()) % 1000000
@@ -338,6 +346,41 @@ def gemini_stream_generate(prompt: str, model_id: int, think_mode: int, file_ref
                 log(f"Retry {attempt+1}/{CONFIG['retry_attempts']}: {e}")
                 time.sleep(CONFIG["retry_delay_sec"])
     raise last_err
+
+
+def _compute_stream_delta(prev_text: str, current_text: str) -> tuple[str, str]:
+    """Return (delta, next_prev) only when current_text extends prev_text."""
+    if not current_text:
+        return "", prev_text
+    if not prev_text:
+        return current_text, current_text
+    if current_text.startswith(prev_text):
+        return current_text[len(prev_text):], current_text
+    if prev_text.startswith(current_text):
+        return "", prev_text
+    # Non-prefix replacement (e.g. second draft/candidate): keep prev_text
+    # rather than splicing two texts together at len(prev_text).
+    log(f"Stream non-prefix replacement ignored (prev={len(prev_text)} chars, cur={len(current_text)} chars)")
+    return "", prev_text
+
+
+_THINK_TAG_RE = re.compile(r"<(think|thought)>(.*?)</\1>\s*", re.DOTALL | re.IGNORECASE)
+
+
+def split_thinking_blocks(text: str) -> tuple[str, str]:
+    """Extract <think>/<thought> blocks from text into (thinking, visible_text)."""
+    if not text or ("<think" not in text.lower() and "<thought" not in text.lower()):
+        return "", text
+    parts = []
+
+    def _collect(match):
+        body = match.group(2).strip()
+        if body:
+            parts.append(body)
+        return ""
+
+    visible = _THINK_TAG_RE.sub(_collect, text).lstrip("\r\n")
+    return "\n\n".join(parts), visible
 
 
 def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, file_refs: list = None):
@@ -430,16 +473,16 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
                                 for part in inner2[4]:
                                     if isinstance(part, list) and len(part) > 1 and part[1] and isinstance(part[1], list):
                                         for t in part[1]:
-                                            if isinstance(t, str) and len(t) > len(prev_text):
-                                                delta = t[len(prev_text):]
-                                                delta = clean_gemini_text(
-                                                    delta, strip=False,
-                                                    format_elicitations=False,
-                                                    strip_workspace_err=False,
-                                                )
+                                            if isinstance(t, str):
+                                                delta, prev_text = _compute_stream_delta(prev_text, t)
                                                 if delta:
-                                                    yield delta
-                                                prev_text = t
+                                                    delta = clean_gemini_text(
+                                                        delta, strip=False,
+                                                        format_elicitations=False,
+                                                        strip_workspace_err=False,
+                                                    )
+                                                    if delta:
+                                                        yield delta
                         except (json.JSONDecodeError, IndexError, TypeError):
                             pass
         except Exception as e:
@@ -540,6 +583,8 @@ class _StreamTagFilter:
     """Buffer and filter Gemini Web internal XML tags across arbitrary SSE chunks."""
 
     _OPENERS = (
+        ("<think>", "think"),
+        ("<thought>", "thought"),
         ("<FollowUp", "followup"),
         ("<tool_output", "tool_output"),
         ("<orchestrator_note", "orch_note"),
@@ -549,9 +594,16 @@ class _StreamTagFilter:
         ("I can’t use ", "workspace_err"),
     )
 
-    def __init__(self, on_text, on_elicitation=None):
+    _SKIP_DELIMITERS = {
+        "tool_output": ("</tool_output>", 16384),
+        "orch_note": ("</orchestrator_note>", 4096),
+        "orch_bare": ("\n\n", 4096),
+    }
+
+    def __init__(self, on_text, on_elicitation=None, on_thinking=None):
         self._on_text = on_text
         self._on_elicitation = on_elicitation
+        self._on_thinking = on_thinking
         self._buf = ""
         self._mode = None
         self.dropped_workspace_err = False
@@ -581,6 +633,32 @@ class _StreamTagFilter:
                         self._on_text(safe)
                     self._buf = self._buf[len(safe):]
                     break
+            elif self._mode in ("think", "thought"):
+                open_tag = f"<{self._mode}>"
+                close_tag = f"</{self._mode}>"
+                if self._buf.startswith(open_tag):
+                    self._buf = self._buf[len(open_tag):]
+                end_idx = self._buf.find(close_tag)
+                if end_idx != -1:
+                    chunk = self._buf[:end_idx]
+                    self._buf = self._buf[end_idx + len(close_tag):].lstrip("\r\n")
+                    self._mode = None
+                    if chunk:
+                        if self._on_thinking is not None:
+                            self._on_thinking(chunk)
+                        else:
+                            self._on_text(open_tag + chunk + close_tag)
+                else:
+                    hold = 0
+                    for k in range(min(len(self._buf), len(close_tag) - 1), 0, -1):
+                        if self._buf.endswith(close_tag[:k]):
+                            hold = k
+                            break
+                    safe = self._buf[:-hold] if hold else self._buf
+                    if safe and self._on_thinking is not None:
+                        self._on_thinking(safe)
+                        self._buf = self._buf[len(safe):]
+                    break
             elif self._mode == "followup":
                 m = _FOLLOWUP_RE.match(self._buf)
                 if m:
@@ -592,34 +670,13 @@ class _StreamTagFilter:
                     break
                 else:
                     break
-            elif self._mode == "tool_output":
-                end_idx = self._buf.find("</tool_output>")
+            elif self._mode in self._SKIP_DELIMITERS:
+                delim, max_len = self._SKIP_DELIMITERS[self._mode]
+                end_idx = self._buf.find(delim)
                 if end_idx != -1:
-                    self._buf = self._buf[end_idx + len("</tool_output>"):].lstrip("\r\n")
+                    self._buf = self._buf[end_idx + len(delim):].lstrip("\r\n")
                     self._mode = None
-                elif len(self._buf) > 16384:
-                    self._buf = ""
-                    self._mode = None
-                    break
-                else:
-                    break
-            elif self._mode == "orch_note":
-                end_idx = self._buf.find("</orchestrator_note>")
-                if end_idx != -1:
-                    self._buf = self._buf[end_idx + len("</orchestrator_note>"):].lstrip("\r\n")
-                    self._mode = None
-                elif len(self._buf) > 4096:
-                    self._buf = ""
-                    self._mode = None
-                    break
-                else:
-                    break
-            elif self._mode == "orch_bare":
-                end_idx = self._buf.find("\n\n")
-                if end_idx != -1:
-                    self._buf = self._buf[end_idx + 2:].lstrip("\r\n")
-                    self._mode = None
-                elif len(self._buf) > 4096:
+                elif len(self._buf) > max_len:
                     self._buf = ""
                     self._mode = None
                     break
@@ -668,6 +725,11 @@ class _StreamTagFilter:
         if self._buf:
             if self._mode is None:
                 self._on_text(self._buf)
+            elif self._mode in ("think", "thought"):
+                if self._on_thinking is not None:
+                    self._on_thinking(self._buf)
+                else:
+                    self._on_text(self._buf)
             elif self._mode == "elicitation":
                 self._on_text(_format_elicitations(self._buf))
             elif self._mode == "workspace_err":
@@ -936,13 +998,12 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
         if tool_defs:
             tools_json = _defang_google_workspace_urls(_serialize_tools(tool_defs))
             tools_block = (
-                "IMPORTANT — TEXT-BASED TOOL PROTOCOL:\n"
-                "Do NOT invoke Gemini's native/built-in function-calling or `tool_code` runtime (native calls will fail with INVALID_ARGUMENT). "
-                "Instead, write PLAIN TEXT Markdown fenced code blocks with language `tool_call` in your normal reply; "
-                "the external orchestrator parses those text blocks, executes them, and sends `<tool_output id=\"...\">...</tool_output>` in the next turn.\n\n"
-                "Format (plain Markdown text):\n"
-                '```tool_call\n{"name": "func_name", "arguments": {...}}\n```\n\n'
-                f"Schemas:\n{tools_json}"
+                "You are helping choose and execute the next API call from the available actions below.\n"
+                "When an action is needed, reply with a fenced Markdown code block labeled `tool_call` "
+                "containing valid JSON: {\"name\": \"...\", \"arguments\": {...}}.\n"
+                "Example:\n"
+                '```tool_call\n{"name": "func_name", "arguments": {"param": "value"}}\n```\n\n'
+                f"Available actions:\n{tools_json}"
             )
     for msg in messages:
         role = msg.get("role", "user")
@@ -1003,9 +1064,8 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
         parts.append(
             f"<orchestrator_note>\n"
             f"Active tools: {names_preview}.\n"
-            "When the user asks to edit, write, read, or run something, emit ```tool_call blocks FIRST with no long explanation. "
-            "The host executes them locally — never claim you lack file/tool access. "
-            "Emit PLAIN TEXT ```tool_call blocks only (never native tool_code) and never echo <tool_output> or <orchestrator_note>.\n"
+            "If an action from the list helps answer the request, output only the ```tool_call JSON block(s) first. "
+            "If no action is needed (or after <tool_output> already contains the result), answer the user directly and concisely.\n"
             "</orchestrator_note>"
         )
     return "\n\n".join(p for p in parts if p), images
@@ -1727,14 +1787,35 @@ class GeminiHandler(BaseHTTPRequestHandler):
             try:
                 start_sse()
                 block_idx = 0
+                thinking_block_open = False
                 text_block_open = False
                 emitted_any = False
                 emitted_tools = 0
                 out_chars = 0
 
+                def ensure_thinking_open():
+                    nonlocal thinking_block_open, emitted_any
+                    if not thinking_block_open:
+                        close_text_if_open()
+                        emit_sse("content_block_start", {
+                            "type": "content_block_start",
+                            "index": block_idx,
+                            "content_block": {"type": "thinking", "thinking": ""},
+                        })
+                        thinking_block_open = True
+                        emitted_any = True
+
+                def close_thinking_if_open():
+                    nonlocal thinking_block_open, block_idx
+                    if thinking_block_open:
+                        emit_sse("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                        block_idx += 1
+                        thinking_block_open = False
+
                 def ensure_text_open():
                     nonlocal text_block_open, emitted_any
                     if not text_block_open:
+                        close_thinking_if_open()
                         emit_sse("content_block_start", {
                             "type": "content_block_start",
                             "index": block_idx,
@@ -1750,9 +1831,21 @@ class GeminiHandler(BaseHTTPRequestHandler):
                         block_idx += 1
                         text_block_open = False
 
-                def emit_raw_text(s: str):
+                def emit_thinking(s: str):
                     nonlocal out_chars
                     if not s:
+                        return
+                    ensure_thinking_open()
+                    out_chars += len(s)
+                    emit_sse("content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": block_idx,
+                        "delta": {"type": "thinking_delta", "thinking": s},
+                    })
+
+                def emit_raw_text(s: str):
+                    nonlocal out_chars
+                    if not s or emitted_tools > 0:
                         return
                     ensure_text_open()
                     out_chars += len(s)
@@ -1769,7 +1862,11 @@ class GeminiHandler(BaseHTTPRequestHandler):
                     else:
                         emit_raw_text(_format_elicitations(block))
 
-                tag_filter = _StreamTagFilter(on_text=emit_raw_text, on_elicitation=handle_elicitation)
+                tag_filter = _StreamTagFilter(
+                    on_text=emit_raw_text,
+                    on_elicitation=handle_elicitation,
+                    on_thinking=emit_thinking,
+                )
                 emit_text = tag_filter.feed
                 flush_followup = tag_filter.flush
 
@@ -1779,6 +1876,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                     nonlocal block_idx, emitted_tools, emitted_any, out_chars
                     name, args_obj = _unalias_tool_call(name, args_obj, tool_aliases)
                     flush_followup()
+                    close_thinking_if_open()
                     close_text_if_open()
                     tid = f"call_{uuid.uuid4().hex[:8]}"
                     args_json = json.dumps(args_obj, ensure_ascii=False)
@@ -1883,12 +1981,14 @@ class GeminiHandler(BaseHTTPRequestHandler):
                         emit_text(pending)
 
                 flush_followup()
+                close_thinking_if_open()
                 close_text_if_open()
                 if not emitted_any and tag_filter.dropped_workspace_err:
                     emit_raw_text(_WORKSPACE_BLOCKED_FALLBACK)
                 if not emitted_any:
                     ensure_text_open()
                     flush_followup()
+                close_thinking_if_open()
                 close_text_if_open()
                 stop_reason = "tool_use" if emitted_tools else "end_turn"
                 emit_sse("message_delta", {
@@ -1927,9 +2027,12 @@ class GeminiHandler(BaseHTTPRequestHandler):
             else:
                 text = _format_elicitations(text).strip()
 
+        thinking_text, visible_text = split_thinking_blocks(text)
         content_blocks = []
-        if text:
-            content_blocks.append({"type": "text", "text": text})
+        if thinking_text:
+            content_blocks.append({"type": "thinking", "thinking": thinking_text})
+        if visible_text:
+            content_blocks.append({"type": "text", "text": visible_text})
         if tool_calls:
             for tc in tool_calls:
                 try:
@@ -1950,7 +2053,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
         stop_reason = "tool_use" if tool_calls else "end_turn"
         output_tokens = max(
             1,
-            (len(text) + sum(len(tc["function"]["arguments"]) for tc in (tool_calls or []))) // 4,
+            (len(thinking_text) + len(visible_text) + sum(len(tc["function"]["arguments"]) for tc in (tool_calls or []))) // 4,
         )
 
         self.send_json({
