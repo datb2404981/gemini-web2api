@@ -249,6 +249,9 @@ def upload_images(images: list) -> list:
 
 # ─── Gemini Protocol ─────────────────────────────────────────────────────────
 
+_TRANSIENT_GEMINI_ERR = "I seem to be encountering an error. Can I try something else for you?"
+
+
 def gemini_stream_generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None) -> str:
     """Send prompt to Gemini StreamGenerate with retry."""
     inner = [None] * 80
@@ -318,7 +321,7 @@ def gemini_stream_generate(prompt: str, model_id: int, think_mode: int, file_ref
                 resp = urllib.request.urlopen(req, context=ctx, timeout=CONFIG["request_timeout_sec"])
             raw = resp.read().decode("utf-8", errors="replace")
             if (
-                "I seem to be encountering an error. Can I try something else for you?" in raw
+                _TRANSIENT_GEMINI_ERR in raw
                 and attempt < CONFIG["retry_attempts"] - 1
             ):
                 log(f"Retry {attempt+1}/{CONFIG['retry_attempts']}: Gemini transient error message")
@@ -445,56 +448,87 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
             yield text
         return
 
-    prev_text = ""
+    max_attempts = max(1, CONFIG["retry_attempts"])
     transport = httpx.HTTPTransport(proxy=proxy) if proxy else None
-    with httpx.Client(transport=transport, timeout=CONFIG["request_timeout_sec"], verify=True) as client:
-        try:
-            with client.stream("POST", url, content=body, headers=headers) as resp:
-                resp.raise_for_status()
-                buf = ""
-                for chunk in resp.iter_text():
-                    buf += chunk
-                    if "BardErrorInfo" in buf:
-                        import re as _re
-                        m = _re.search(r'BardErrorInfo"?,?\s*\[(\d+)', buf)
-                        if m:
-                            raise RuntimeError(f"Gemini upstream rejected request: BardErrorInfo [{m.group(1)}]")
-                    while "\n" in buf:
-                        line, buf = buf.split("\n", 1)
-                        if '"wrb.fr"' not in line or len(line) < 200:
-                            continue
-                        try:
-                            arr = json.loads(line)
-                            inner_str = arr[0][2]
-                            if not inner_str or len(inner_str) < 50:
+    for attempt in range(max_attempts):
+        prev_text = ""
+        lead_buf = ""
+        lead_flushed = False
+        should_retry = False
+        with httpx.Client(transport=transport, timeout=CONFIG["request_timeout_sec"], verify=True) as client:
+            try:
+                with client.stream("POST", url, content=body, headers=headers) as resp:
+                    resp.raise_for_status()
+                    buf = ""
+                    for chunk in resp.iter_text():
+                        buf += chunk
+                        if "BardErrorInfo" in buf:
+                            import re as _re
+                            m = _re.search(r'BardErrorInfo"?,?\s*\[(\d+)', buf)
+                            if m:
+                                raise RuntimeError(f"Gemini upstream rejected request: BardErrorInfo [{m.group(1)}]")
+                        while "\n" in buf:
+                            line, buf = buf.split("\n", 1)
+                            if '"wrb.fr"' not in line or len(line) < 200:
                                 continue
-                            inner2 = json.loads(inner_str)
-                            if isinstance(inner2, list) and len(inner2) > 4 and inner2[4]:
-                                for part in inner2[4]:
-                                    if isinstance(part, list) and len(part) > 1 and part[1] and isinstance(part[1], list):
-                                        for t in part[1]:
-                                            if isinstance(t, str):
-                                                delta, prev_text = _compute_stream_delta(prev_text, t)
-                                                if delta:
-                                                    delta = clean_gemini_text(
-                                                        delta, strip=False,
-                                                        format_elicitations=False,
-                                                        strip_workspace_err=False,
-                                                    )
+                            try:
+                                arr = json.loads(line)
+                                inner_str = arr[0][2]
+                                if not inner_str or len(inner_str) < 50:
+                                    continue
+                                inner2 = json.loads(inner_str)
+                                if isinstance(inner2, list) and len(inner2) > 4 and inner2[4]:
+                                    for part in inner2[4]:
+                                        if isinstance(part, list) and len(part) > 1 and part[1] and isinstance(part[1], list):
+                                            for t in part[1]:
+                                                if isinstance(t, str):
+                                                    delta, prev_text = _compute_stream_delta(prev_text, t)
                                                     if delta:
-                                                        yield delta
-                        except (json.JSONDecodeError, IndexError, TypeError):
-                            pass
-        except Exception as e:
-            if HAS_HTTPX and hasattr(e, 'response') and getattr(e.response, 'status_code', 0) == 405:
-                if update_bl_if_needed():
-                    log("BL updated, falling back to non-streaming for this request")
-                    raw = gemini_stream_generate(prompt, model_id, think_mode, file_refs)
-                    text = extract_response_text(raw)
-                    if text:
-                        yield text
-                    return
-            raise
+                                                        delta = clean_gemini_text(
+                                                            delta, strip=False,
+                                                            format_elicitations=False,
+                                                            strip_workspace_err=False,
+                                                        )
+                                                        if delta:
+                                                            if lead_flushed:
+                                                                yield delta
+                                                            else:
+                                                                lead_buf += delta
+                                                                stripped = lead_buf.lstrip()
+                                                                if _TRANSIENT_GEMINI_ERR in lead_buf and attempt < max_attempts - 1:
+                                                                    log(f"Stream retry {attempt+1}/{max_attempts}: Gemini transient error message")
+                                                                    should_retry = True
+                                                                    break
+                                                                if not _TRANSIENT_GEMINI_ERR.startswith(stripped) or len(stripped) > len(_TRANSIENT_GEMINI_ERR):
+                                                                    yield lead_buf
+                                                                    lead_buf = ""
+                                                                    lead_flushed = True
+                                            if should_retry:
+                                                break
+                                        if should_retry:
+                                            break
+                                if should_retry:
+                                    break
+                            except (json.JSONDecodeError, IndexError, TypeError):
+                                pass
+                        if should_retry:
+                            break
+            except Exception as e:
+                if HAS_HTTPX and hasattr(e, 'response') and getattr(e.response, 'status_code', 0) == 405:
+                    if update_bl_if_needed():
+                        log("BL updated, falling back to non-streaming for this request")
+                        raw = gemini_stream_generate(prompt, model_id, think_mode, file_refs)
+                        text = extract_response_text(raw)
+                        if text:
+                            yield text
+                        return
+                raise
+        if should_retry:
+            time.sleep(CONFIG["retry_delay_sec"])
+            continue
+        if not lead_flushed and lead_buf:
+            yield lead_buf
+        return
 
 
 _FOLLOWUP_RE = re.compile(r'<FollowUp\b(?:"[^"]*"|\'[^\']*\'|[^>"\'])*(?:/>|>.*?</FollowUp>)', re.DOTALL)
