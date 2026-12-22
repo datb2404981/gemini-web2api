@@ -325,6 +325,19 @@ class CustomModelAndEffortTests(unittest.TestCase):
         self.assertIn("__Secure-1PSIDCC=new_1p", merged)
         self.assertNotIn("EMPTY=", merged)
 
+    def test_messages_to_prompt_skips_tools_on_image_gen_turn(self):
+        tools = [{"type": "function", "function": {"name": "Read", "description": "Read file", "parameters": {}}}]
+        prompt_img, _ = _GW.messages_to_prompt(
+            [{"role": "user", "content": "Tạo một tấm ảnh giao diện SaaS đẹp"}],
+            tools,
+        )
+        self.assertNotIn("Available actions:", prompt_img)
+        prompt_code, _ = _GW.messages_to_prompt(
+            [{"role": "user", "content": "Đọc file README.md"}],
+            tools,
+        )
+        self.assertIn("Available actions:", prompt_code)
+
 
 if __name__ == "__main__":
     unittest.main()

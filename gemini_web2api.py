@@ -1186,8 +1186,38 @@ def _unalias_tool_call(name: str, args_obj, aliases: dict) -> tuple:
     return real_name, args_obj
 
 
+_IMAGE_GEN_INTENT_RE = re.compile(
+    r"(?:tạo|vẽ|sinh)\s+(?:(?:lại|giúp|cho|mình|tui|tôi|một|1|vài|tấm|bức|cái|con)\s+)*(?:ảnh|hình|mockup)|"
+    r"(?:generate|create|draw|make)\s+(?:(?:me|an?|the|another|new)\s+)*(?:image|picture|photo|illustration|icon|mockup)",
+    re.IGNORECASE,
+)
+
+
+def _is_image_gen_turn(messages: list) -> bool:
+    """Return True when the latest user turn explicitly asks to generate an image."""
+    for msg in reversed(messages or []):
+        if msg.get("role") == "user":
+            txt = _extract_msg_text(msg)
+            return bool(_IMAGE_GEN_INTENT_RE.search(txt))
+    return False
+
+
+def _extract_msg_text(msg: dict) -> str:
+    content = msg.get("content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(
+            c.get("text", "") for c in content
+            if isinstance(c, dict) and c.get("type") in ("text", "input_text", "output_text")
+        )
+    return ""
+
+
 def messages_to_prompt(messages: list, tools: list = None) -> tuple:
     """Convert OpenAI messages to (prompt_str, images_list)."""
+    if tools and _is_image_gen_turn(messages):
+        tools = None
     system_parts = []
     conv_parts = []
     images = []
