@@ -339,6 +339,12 @@ class CustomModelAndEffortTests(unittest.TestCase):
             tools,
         )
         self.assertIn("Available actions:", prompt_code)
+        prompt_mixed, _ = _GW.messages_to_prompt(
+            [{"role": "user", "content": "Sửa src/views/HomeView.vue và tạo mockup giống drawteam-workspace.html"}],
+            tools,
+        )
+        self.assertIn("Available actions:", prompt_mixed)
+        self.assertNotIn("built-in image generation capability", prompt_mixed)
 
 
 if __name__ == "__main__":

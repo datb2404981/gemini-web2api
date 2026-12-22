@@ -1199,11 +1199,21 @@ _IMAGE_GEN_INTENT_RE = re.compile(
 )
 
 
+_CODE_FILE_HINT_RE = re.compile(
+    r"(?:\.(?:vue|tsx?|jsx?|rs|py|html|css|json|md|toml|yaml|yml)\b|"
+    r"\b(?:src|crates|packages|docs|tests)/|"
+    r"\b(?:sửa|chỉnh|cập nhật|viết\s+code|đọc\s+file|chạy\s+test|commit|build)\b)",
+    re.IGNORECASE,
+)
+
+
 def _is_image_gen_turn(messages: list) -> bool:
-    """Return True when the latest user turn explicitly asks to generate an image."""
+    """Return True only when the latest user turn is a pure image-generation request."""
     for msg in reversed(messages or []):
         if msg.get("role") == "user":
             txt = _extract_msg_text(msg)
+            if _CODE_FILE_HINT_RE.search(txt):
+                return False
             return bool(_IMAGE_GEN_INTENT_RE.search(txt))
     return False
 
