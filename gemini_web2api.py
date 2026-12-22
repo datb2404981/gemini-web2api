@@ -335,6 +335,10 @@ def upload_images(images: list) -> list:
 # ─── Gemini Protocol ─────────────────────────────────────────────────────────
 
 _TRANSIENT_GEMINI_ERR = "I seem to be encountering an error. Can I try something else for you?"
+_TRANSIENT_GEMINI_ERRS = (
+    _TRANSIENT_GEMINI_ERR,
+    "I'm having a hard time fulfilling your request. Can I help you with something else instead?",
+)
 
 
 def gemini_stream_generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None) -> str:
@@ -406,7 +410,7 @@ def gemini_stream_generate(prompt: str, model_id: int, think_mode: int, file_ref
                 resp = urllib.request.urlopen(req, context=ctx, timeout=CONFIG["request_timeout_sec"])
             raw = resp.read().decode("utf-8", errors="replace")
             if (
-                _TRANSIENT_GEMINI_ERR in raw
+                any(err in raw for err in _TRANSIENT_GEMINI_ERRS)
                 and attempt < CONFIG["retry_attempts"] - 1
             ):
                 log(f"Retry {attempt+1}/{CONFIG['retry_attempts']}: Gemini transient error message")
@@ -583,11 +587,11 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
                                                             else:
                                                                 lead_buf += delta
                                                                 stripped = lead_buf.lstrip()
-                                                                if _TRANSIENT_GEMINI_ERR in lead_buf and attempt < max_attempts - 1:
+                                                                if any(err in lead_buf for err in _TRANSIENT_GEMINI_ERRS) and attempt < max_attempts - 1:
                                                                     log(f"Stream retry {attempt+1}/{max_attempts}: Gemini transient error message")
                                                                     should_retry = True
                                                                     break
-                                                                if not _TRANSIENT_GEMINI_ERR.startswith(stripped) or len(stripped) > len(_TRANSIENT_GEMINI_ERR):
+                                                                if not any(err.startswith(stripped) for err in _TRANSIENT_GEMINI_ERRS) or len(stripped) > max(len(e) for e in _TRANSIENT_GEMINI_ERRS):
                                                                     yield lead_buf
                                                                     lead_buf = ""
                                                                     lead_flushed = True
@@ -1367,6 +1371,8 @@ ANTHROPIC_MODELS = [
 ]
 ANTHROPIC_MODEL_MAP = {
     **{aid: gmodel for aid, _, gmodel in ANTHROPIC_MODELS},
+    "claude-sonnet-5": "gemini-neon",
+    "claude-sonnet-5-6": "gemini-neon",
     "claude-fable-5-2": "gemini-4-hydrogen-thinking",
     "claude-opus-4-6": "gemini-4-hydrogen-thinking",
     "claude-sonnet-4-6": "gemini-4-hydrogen",
