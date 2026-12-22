@@ -698,6 +698,7 @@ def clean_gemini_text(
     text = _ORCH_NOTE_RE.sub('', text)
     text = re.sub(r'\[Orchestrator\]:[^\n]*(?:\n(?!\n)[^\n]*)*\n*', '', text)
     text = _FOLLOWUP_RE.sub('', text)
+    text = re.sub(r'<Image\b[^>]*/>|https?://googleusercontent\.com/image_generation_content/\S+', '', text, flags=re.IGNORECASE)
     if strip_workspace_err:
         text = _WORKSPACE_ERR_RE.sub('', text)
     if format_elicitations:
