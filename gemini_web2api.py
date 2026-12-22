@@ -1366,8 +1366,11 @@ def google_contents_to_prompt(req: dict) -> tuple:
 
 ANTHROPIC_MODELS = [
     ("claude-opus-5-5", "Claude Opus 5.5", "gemini-carbon"),
+    ("claude-sonnet-5-6", "Claude Sonnet 5.6", "gemini-neon"),
     ("claude-sonnet-5-5", "Claude Sonnet 5.5", "gemini-neon"),
+    ("claude-sonnet-5", "Claude Sonnet 5", "gemini-neon"),
     ("claude-haiku-5-5", "Claude Haiku 5.5", "gemini-helium"),
+    ("claude-fable-5-2", "Claude Fable 5.2", "gemini-4-hydrogen-thinking"),
 ]
 ANTHROPIC_MODEL_MAP = {
     **{aid: gmodel for aid, _, gmodel in ANTHROPIC_MODELS},
@@ -1619,6 +1622,22 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/v1") and not self._authorized():
                 self.send_json({"error": {"message": "invalid api key"}}, 401)
+                return
+            if path.startswith("/v1/models/"):
+                mid = path[len("/v1/models/"):].strip()
+                if mid in ANTHROPIC_MODEL_MAP or mid in MODELS:
+                    display = next((d for aid, d, _ in ANTHROPIC_MODELS if aid == mid), mid)
+                    self.send_json({
+                        "id": mid,
+                        "type": "model",
+                        "display_name": display,
+                        "created_at": "2026-02-01T00:00:00Z",
+                        "object": "model",
+                        "created": 1700000000,
+                        "owned_by": "anthropic" if mid in ANTHROPIC_MODEL_MAP else "google",
+                    })
+                    return
+                self.send_json({"error": {"type": "not_found_error", "message": f"model not found: {mid}"}}, 404)
                 return
             if path == "/v1/models":
                 is_anthropic = bool(self.headers.get("anthropic-version")) or ("limit=" in self.path)
