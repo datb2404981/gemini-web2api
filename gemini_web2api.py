@@ -181,6 +181,21 @@ def rotate_cookies_if_needed(force: bool = False) -> bool:
         _COOKIE_ROTATE_STATE["rotating"] = True
         _COOKIE_ROTATE_STATE["last_ts"] = now
     try:
+        # On macOS, prefer syncing fresh cookies directly from Chrome when available
+        # (Google RotateCookies does not reissue __Secure-1PSIDTS).
+        if sys.platform == "darwin":
+            sync_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sync_chrome_cookies.py")
+            if os.path.isfile(sync_script):
+                try:
+                    import importlib.util as _ilu
+                    _spec = _ilu.spec_from_file_location("sync_chrome_cookies", sync_script)
+                    _mod = _ilu.module_from_spec(_spec)
+                    _spec.loader.exec_module(_mod)
+                    if _mod.sync_from_chrome(cookie_file):
+                        log("Chrome cookies synced successfully")
+                        return True
+                except Exception as _ce:
+                    log(f"Chrome cookie sync skipped: {_ce}")
         with open(cookie_file, "r", encoding="utf-8") as f:
             raw = f.read().strip()
         if not raw.startswith("{"):
