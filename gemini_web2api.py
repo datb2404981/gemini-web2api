@@ -1187,7 +1187,8 @@ def _unalias_tool_call(name: str, args_obj, aliases: dict) -> tuple:
 
 
 _IMAGE_GEN_INTENT_RE = re.compile(
-    r"(?:tạo|vẽ|sinh)\s+(?:(?:lại|giúp|cho|mình|tui|tôi|một|1|vài|tấm|bức|cái|con)\s+)*(?:ảnh|hình|mockup)|"
+    r"(?:tạo|vẽ|sinh|cho|gửi|xuất)\s+(?:(?:lại|giúp|cho|mình|tui|tôi|một|1|vài|tấm|bức|cái|con)\s+)*(?:ảnh|hình|mockup)|"
+    r"(?:ảnh|hình)\s+minh\s+họa|"
     r"(?:generate|create|draw|make)\s+(?:(?:me|an?|the|another|new)\s+)*(?:image|picture|photo|illustration|icon|mockup)",
     re.IGNORECASE,
 )
@@ -1216,7 +1217,8 @@ def _extract_msg_text(msg: dict) -> str:
 
 def messages_to_prompt(messages: list, tools: list = None) -> tuple:
     """Convert OpenAI messages to (prompt_str, images_list)."""
-    if tools and _is_image_gen_turn(messages):
+    is_img_turn = _is_image_gen_turn(messages)
+    if tools and is_img_turn:
         tools = None
     system_parts = []
     conv_parts = []
@@ -1311,6 +1313,10 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
             "If an action from the list helps answer the request, output only the ```tool_call JSON block(s) first. "
             "If no action is needed (or after <tool_output> already contains the result), answer the user directly and concisely.\n"
             "</orchestrator_note>"
+        )
+    if is_img_turn:
+        parts.append(
+            "Please generate the requested image directly using your built-in image generation capability."
         )
     return "\n\n".join(p for p in parts if p), images
 

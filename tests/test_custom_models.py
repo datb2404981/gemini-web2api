@@ -327,11 +327,13 @@ class CustomModelAndEffortTests(unittest.TestCase):
 
     def test_messages_to_prompt_skips_tools_on_image_gen_turn(self):
         tools = [{"type": "function", "function": {"name": "Read", "description": "Read file", "parameters": {}}}]
-        prompt_img, _ = _GW.messages_to_prompt(
-            [{"role": "user", "content": "Tạo một tấm ảnh giao diện SaaS đẹp"}],
-            tools,
-        )
-        self.assertNotIn("Available actions:", prompt_img)
+        for text in (
+            "Tạo một tấm ảnh giao diện SaaS đẹp",
+            "tui muốn tạo một trang giao diện đẹp hơn này mà chuẩn SaaS hơn thì /chuyen-vien-ui-ux bạn hãy cho tui một tấm ảnh minh họa đi /phan-bien",
+        ):
+            prompt_img, _ = _GW.messages_to_prompt([{"role": "user", "content": text}], tools)
+            self.assertNotIn("Available actions:", prompt_img)
+            self.assertIn("built-in image generation capability", prompt_img)
         prompt_code, _ = _GW.messages_to_prompt(
             [{"role": "user", "content": "Đọc file README.md"}],
             tools,
