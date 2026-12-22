@@ -310,6 +310,21 @@ class CustomModelAndEffortTests(unittest.TestCase):
         self.assertNotIn("gsheets", prompt.lower())
         self.assertNotIn("spreadsheetid", prompt.lower())
 
+    def test_merge_set_cookies_updates_and_skips_deleted(self):
+        merged, updated = _GW._merge_set_cookies(
+            "SID=old_sid; SIDCC=old_cc",
+            [
+                "SIDCC=new_cc; Path=/; HttpOnly",
+                "__Secure-1PSIDCC=new_1p; Secure",
+                "EMPTY=deleted; Path=/",
+            ],
+        )
+        self.assertEqual(updated, ["SIDCC", "__Secure-1PSIDCC"])
+        self.assertIn("SID=old_sid", merged)
+        self.assertIn("SIDCC=new_cc", merged)
+        self.assertIn("__Secure-1PSIDCC=new_1p", merged)
+        self.assertNotIn("EMPTY=", merged)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -142,6 +142,89 @@ def log(msg: str):
         sys.stderr.flush()
 
 
+_COOKIE_ROTATE_LOCK = threading.Lock()
+_COOKIE_ROTATE_INTERVAL_SEC = 540
+_COOKIE_ROTATE_STATE = {"last_ts": 0.0, "rotating": False}
+
+
+def _merge_set_cookies(cookie_str: str, set_cookie_headers: list) -> tuple:
+    """Merge Set-Cookie header values into an existing Cookie header string."""
+    jar = {}
+    for part in (cookie_str or "").split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            jar[k.strip()] = v.strip()
+    updated = []
+    for hdr in (set_cookie_headers or []):
+        kv = hdr.split(";", 1)[0].strip()
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k and v and v.lower() != "deleted":
+                jar[k] = v
+                updated.append(k)
+    return "; ".join(f"{k}={v}" for k, v in jar.items()), updated
+
+
+def rotate_cookies_if_needed(force: bool = False) -> bool:
+    """Refresh short-lived Google session cookies via RotateCookies and persist them."""
+    cookie_file = CONFIG.get("cookie_file")
+    if not cookie_file or not os.path.exists(cookie_file) or not HAS_HTTPX:
+        return False
+    now = time.time()
+    with _COOKIE_ROTATE_LOCK:
+        if _COOKIE_ROTATE_STATE["rotating"]:
+            return False
+        if not force and (now - _COOKIE_ROTATE_STATE["last_ts"] < _COOKIE_ROTATE_INTERVAL_SEC):
+            return False
+        _COOKIE_ROTATE_STATE["rotating"] = True
+        _COOKIE_ROTATE_STATE["last_ts"] = now
+    try:
+        with open(cookie_file, "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+        if not raw.startswith("{"):
+            return False
+        data = json.loads(raw)
+        cookie_str = data.get("cookie", "")
+        if not cookie_str:
+            return False
+        proxy = CONFIG.get("proxy")
+        transport = httpx.HTTPTransport(proxy=proxy) if proxy else None
+        with httpx.Client(transport=transport, timeout=15, verify=True) as client:
+            resp = client.post(
+                "https://accounts.google.com/RotateCookies",
+                headers={
+                    "Content-Type": "application/json",
+                    "Cookie": cookie_str,
+                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                },
+                content='[000,"-0000000000000000000"]',
+            )
+        if resp.status_code != 200:
+            log(f"RotateCookies returned HTTP {resp.status_code}")
+            return False
+        merged, updated = _merge_set_cookies(cookie_str, resp.headers.get_list("set-cookie"))
+        if not updated:
+            return False
+        data["cookie"] = merged
+        with open(cookie_file, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        try:
+            os.chmod(cookie_file, 0o600)
+        except OSError:
+            pass
+        log(f"RotateCookies updated {len(updated)} cookie(s): {', '.join(updated)}")
+        return True
+    except Exception as e:
+        log(f"RotateCookies error: {e}")
+        return False
+    finally:
+        with _COOKIE_ROTATE_LOCK:
+            _COOKIE_ROTATE_STATE["rotating"] = False
+
+
 def load_cookie() -> tuple:
     """Load cookie from file. Returns (cookie_str, sapisid)."""
     cookie_file = CONFIG.get("cookie_file")
@@ -149,6 +232,8 @@ def load_cookie() -> tuple:
         return "", None
     if not os.path.exists(cookie_file):
         return "", None
+    if CONFIG.get("auto_rotate_cookies", True):
+        rotate_cookies_if_needed()
     try:
         with open(cookie_file, "r") as f:
             content = f.read().strip()
