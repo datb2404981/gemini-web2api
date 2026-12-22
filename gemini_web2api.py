@@ -1365,18 +1365,18 @@ def google_contents_to_prompt(req: dict) -> tuple:
 
 
 ANTHROPIC_MODELS = [
+    ("claude-opus-5-6", "Claude Opus 5.6", "gemini-carbon"),
     ("claude-opus-5-5", "Claude Opus 5.5", "gemini-carbon"),
+    ("claude-fable-5-2", "Claude Fable 5.2", "gemini-4-hydrogen-thinking"),
     ("claude-sonnet-5-6", "Claude Sonnet 5.6", "gemini-neon"),
     ("claude-sonnet-5-5", "Claude Sonnet 5.5", "gemini-neon"),
     ("claude-sonnet-5", "Claude Sonnet 5", "gemini-neon"),
     ("claude-haiku-5-5", "Claude Haiku 5.5", "gemini-helium"),
-    ("claude-fable-5-2", "Claude Fable 5.2", "gemini-4-hydrogen-thinking"),
 ]
 ANTHROPIC_MODEL_MAP = {
     **{aid: gmodel for aid, _, gmodel in ANTHROPIC_MODELS},
-    "claude-sonnet-5": "gemini-neon",
-    "claude-sonnet-5-6": "gemini-neon",
-    "claude-fable-5-2": "gemini-4-hydrogen-thinking",
+    "claude-opus-5": "gemini-carbon",
+    "claude-haiku-5-6": "gemini-helium",
     "claude-opus-4-6": "gemini-4-hydrogen-thinking",
     "claude-sonnet-4-6": "gemini-4-hydrogen",
     "claude-haiku-4-5-20251001": "gemini-4-neon",
