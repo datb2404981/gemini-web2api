@@ -323,13 +323,19 @@ def update_bl_if_needed() -> bool:
     return False
 
 
+_IMAGE_UPLOAD_CACHE = {}
+_IMAGE_UPLOAD_CACHE_LOCK = threading.Lock()
+_IMAGE_UPLOAD_CACHE_TTL = 43200  # 12h (Google /contrib_service/ttl_1d lives 24h)
+
+
 def upload_images(images: list) -> list:
-    """Upload parsed OpenAI image parts and return Gemini file references."""
+    """Upload parsed OpenAI image parts and return Gemini file references (with SHA-256 cache)."""
     if not images:
         return None
     from gemini_web2api.multimodal import detect_image_mime, fetch_image_bytes, upload_image
 
     file_refs = []
+    now = time.time()
     for item in images:
         if not (isinstance(item, tuple) and len(item) == 2):
             continue
@@ -339,9 +345,20 @@ def upload_images(images: list) -> list:
             mime = mime or "image/png"
         if not data:
             raise RuntimeError("image fetch failed")
+        digest = hashlib.sha256(data).hexdigest()
+        with _IMAGE_UPLOAD_CACHE_LOCK:
+            cached = _IMAGE_UPLOAD_CACHE.get(digest)
+            if cached and (now - cached[1] < _IMAGE_UPLOAD_CACHE_TTL):
+                file_refs.append(cached[0])
+                continue
         mime = detect_image_mime(data, mime or "image/png")
         try:
-            file_refs.append(upload_image(data, "image.png", mime or "image/png"))
+            ref = upload_image(data, "image.png", mime or "image/png")
+            with _IMAGE_UPLOAD_CACHE_LOCK:
+                if len(_IMAGE_UPLOAD_CACHE) > 256:
+                    _IMAGE_UPLOAD_CACHE.clear()
+                _IMAGE_UPLOAD_CACHE[digest] = (ref, now)
+            file_refs.append(ref)
         except Exception as e:
             raise RuntimeError(f"image upload failed: {e}") from e
     return file_refs if file_refs else None
