@@ -540,6 +540,7 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
         lead_buf = ""
         lead_flushed = False
         should_retry = False
+        gg_dl_urls = []
         with httpx.Client(transport=transport, timeout=CONFIG["request_timeout_sec"], verify=True) as client:
             try:
                 with client.stream("POST", url, content=body, headers=headers) as resp:
@@ -554,6 +555,8 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
                                 raise RuntimeError(f"Gemini upstream rejected request: BardErrorInfo [{m.group(1)}]")
                         while "\n" in buf:
                             line, buf = buf.split("\n", 1)
+                            if "googleusercontent.com/" in line:
+                                gg_dl_urls.extend(_GG_DL_URL_RE.findall(line))
                             if '"wrb.fr"' not in line or len(line) < 200:
                                 continue
                             try:
@@ -613,6 +616,10 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
             continue
         if not lead_flushed and lead_buf:
             yield lead_buf
+        if gg_dl_urls:
+            saved = _download_generated_images(gg_dl_urls)
+            if saved:
+                yield "\n\n" + _format_generated_images_md(saved)
         return
 
 
@@ -861,6 +868,91 @@ class _StreamTagFilter:
         self._mode = None
 
 
+_GG_DL_URL_RE = re.compile(r"https://lh3\.googleusercontent\.com/(?:gg-dl|rd-gg-dl)/[A-Za-z0-9_\-=]+")
+_IMAGE_GEN_TAG_RE = re.compile(r"<Image\b[^>]*/>|https?://googleusercontent\.com/image_generation_content/\S+", re.IGNORECASE)
+
+
+def _generated_image_dir() -> str:
+    import tempfile
+    d = os.path.join(tempfile.gettempdir(), "gemini_web2api_images")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _download_generated_images(urls: list) -> list:
+    """Download Gemini Web generated images using 1PSID + 1PSIDTS cookies and return [(local_path, local_url)]."""
+    if not urls or not HAS_HTTPX:
+        return []
+    cookie_str, _ = load_cookie()
+    if not cookie_str:
+        return []
+    jar = {}
+    for part in cookie_str.split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            jar[k.strip()] = v.strip()
+    if not jar.get("__Secure-1PSID"):
+        return []
+    cookies = {"__Secure-1PSID": jar["__Secure-1PSID"]}
+    if jar.get("__Secure-1PSIDTS"):
+        cookies["__Secure-1PSIDTS"] = jar["__Secure-1PSIDTS"]
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Referer": "https://gemini.google.com/",
+        "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    proxy = CONFIG.get("proxy")
+    transport = httpx.HTTPTransport(proxy=proxy) if proxy else None
+    out_dir = _generated_image_dir()
+    saved = []
+    seen = set()
+    with httpx.Client(cookies=cookies, headers=headers, transport=transport, follow_redirects=True, timeout=30) as client:
+        for raw_url in urls:
+            if raw_url in seen:
+                continue
+            seen.add(raw_url)
+            dl_url = raw_url if re.search(r"=(?:s\d+|d)(?:$|[^A-Za-z0-9])", raw_url) else f"{raw_url}=s0"
+            try:
+                r = client.get(dl_url)
+                ct = (r.headers.get("content-type") or "").lower()
+                if r.status_code == 200 and ct.startswith("image/") and r.content:
+                    ext = "png" if "png" in ct else ("webp" if "webp" in ct else "jpg")
+                    fname = f"{uuid.uuid4().hex}.{ext}"
+                    fpath = os.path.join(out_dir, fname)
+                    with open(fpath, "wb") as f:
+                        f.write(r.content)
+                    local_url = f"http://127.0.0.1:{CONFIG['port']}/images/{fname}"
+                    log(f"Generated image saved: {fname} ({len(r.content)} bytes)")
+                    saved.append((fpath, local_url))
+                else:
+                    log(f"Generated image download failed: status={r.status_code} type={ct}")
+            except Exception as e:
+                log(f"Generated image download error: {e}")
+    return saved
+
+
+def _format_generated_images_md(saved: list) -> str:
+    if not saved:
+        return ""
+    blocks = []
+    for fpath, local_url in saved:
+        blocks.append(f"![Generated image]({local_url})\n\nFile: [image](file://{fpath})")
+    return "\n\n".join(blocks)
+
+
+def _attach_generated_images(text: str, raw: str) -> str:
+    urls = _GG_DL_URL_RE.findall(raw or "")
+    if not urls:
+        return text
+    saved = _download_generated_images(urls)
+    if not saved:
+        return text
+    cleaned = _IMAGE_GEN_TAG_RE.sub("", text).strip()
+    md = _format_generated_images_md(saved)
+    return f"{cleaned}\n\n{md}".strip() if cleaned else md
+
+
 def extract_response_text(raw: str, format_elicitations: bool = True) -> str:
     """Parse StreamGenerate response to extract final text."""
     import re as _re
@@ -891,7 +983,10 @@ def extract_response_text(raw: str, format_elicitations: bool = True) -> str:
         if t.strip():
             text = t
             break
-    return clean_gemini_text(text, format_elicitations=format_elicitations)
+    cleaned = clean_gemini_text(text, format_elicitations=format_elicitations)
+    if "googleusercontent.com/" in raw:
+        cleaned = _attach_generated_images(cleaned, raw)
+    return cleaned
 
 
 # ─── OpenAI Format Helpers ───────────────────────────────────────────────────
@@ -1459,6 +1554,26 @@ class GeminiHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             path = self.path.split("?", 1)[0]
+            if path.startswith("/images/"):
+                m_img = re.fullmatch(r"/images/([a-f0-9]+\.(?:png|jpg|jpeg|webp))", path)
+                if not m_img:
+                    self.send_json({"error": {"message": "invalid image path"}}, 404)
+                    return
+                fpath = os.path.join(_generated_image_dir(), m_img.group(1))
+                if not os.path.isfile(fpath):
+                    self.send_json({"error": {"message": "image not found"}}, 404)
+                    return
+                ext = fpath.rsplit(".", 1)[-1].lower()
+                mime = "image/png" if ext == "png" else ("image/webp" if ext == "webp" else "image/jpeg")
+                with open(fpath, "rb") as f:
+                    data = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "public, max-age=3600")
+                self.end_headers()
+                self.wfile.write(data)
+                return
             if path.startswith("/v1") and not self._authorized():
                 self.send_json({"error": {"message": "invalid api key"}}, 401)
                 return
