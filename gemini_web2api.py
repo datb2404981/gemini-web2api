@@ -1370,7 +1370,7 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
         parts.append(tools_block)
     parts.extend(conv_parts)
     if tools_block:
-        names_preview = ", ".join(tool_names[:8])
+        names_preview = ", ".join(tool_names)
         parts.append(
             f"<orchestrator_note>\n"
             f"Active tools: {names_preview}.\n"
