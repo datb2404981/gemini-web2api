@@ -573,6 +573,7 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
     transport = httpx.HTTPTransport(proxy=proxy) if proxy else None
     for attempt in range(max_attempts):
         prev_text = ""
+        latest_tool_draft = ""
         lead_buf = ""
         lead_flushed = False
         should_retry = False
@@ -606,6 +607,8 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
                                         if isinstance(part, list) and len(part) > 1 and part[1] and isinstance(part[1], list):
                                             for t in part[1]:
                                                 if isinstance(t, str):
+                                                    if "```tool_call" in t and len(t) >= len(latest_tool_draft):
+                                                        latest_tool_draft = t
                                                     delta, prev_text = _compute_stream_delta(prev_text, t)
                                                     if delta:
                                                         delta = clean_gemini_text(
@@ -652,6 +655,20 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
             continue
         if not lead_flushed and lead_buf:
             yield lead_buf
+        if latest_tool_draft and latest_tool_draft != prev_text:
+            _, emitted_calls = parse_tool_calls(prev_text)
+            _, final_calls = parse_tool_calls(latest_tool_draft)
+            if len(final_calls) > len(emitted_calls):
+                recovered = []
+                for tc in final_calls[len(emitted_calls):]:
+                    fn = tc.get("function", {})
+                    recovered.append(
+                        f'```tool_call\n{{"name": "{fn.get("name", "")}", '
+                        f'"arguments": {fn.get("arguments", "{}")}}}\n```'
+                    )
+                if recovered:
+                    log(f"Recovered {len(recovered)} tool_call(s) from non-prefix stream rewrite")
+                    yield "\n\n" + "\n".join(recovered)
         if gg_dl_urls:
             saved = _download_generated_images(gg_dl_urls)
             if saved:
