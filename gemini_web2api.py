@@ -373,6 +373,23 @@ _TRANSIENT_GEMINI_ERRS = (
 )
 
 
+_UPSTREAM_PACE_LOCK = threading.Lock()
+_UPSTREAM_LAST_CALL_TS = 0.0
+_UPSTREAM_MIN_GAP_SEC = 1.5
+_BARD_THROTTLE_CODES = {"1095", "1050", "429"}
+
+
+def _wait_upstream_pacing():
+    """Space out upstream StreamGenerate calls to reduce Google BardErrorInfo [1095] throttling."""
+    global _UPSTREAM_LAST_CALL_TS
+    with _UPSTREAM_PACE_LOCK:
+        now = time.monotonic()
+        wait = _UPSTREAM_MIN_GAP_SEC - (now - _UPSTREAM_LAST_CALL_TS)
+        if wait > 0:
+            time.sleep(wait)
+        _UPSTREAM_LAST_CALL_TS = time.monotonic()
+
+
 def gemini_stream_generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None) -> str:
     """Send prompt to Gemini StreamGenerate with retry."""
     inner = [None] * 80
@@ -429,6 +446,7 @@ def gemini_stream_generate(prompt: str, model_id: int, think_mode: int, file_ref
     last_err = None
     for attempt in range(CONFIG["retry_attempts"]):
         try:
+            _wait_upstream_pacing()
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
             ctx = ssl.create_default_context()
             proxy = CONFIG.get("proxy")
@@ -441,6 +459,13 @@ def gemini_stream_generate(prompt: str, model_id: int, think_mode: int, file_ref
             else:
                 resp = urllib.request.urlopen(req, context=ctx, timeout=CONFIG["request_timeout_sec"])
             raw = resp.read().decode("utf-8", errors="replace")
+            if "BardErrorInfo" in raw and attempt < CONFIG["retry_attempts"] - 1:
+                m_err = re.search(r'BardErrorInfo"?,?\s*\[(\d+)', raw)
+                if m_err and m_err.group(1) in _BARD_THROTTLE_CODES:
+                    delay = 4 * (2 ** attempt)
+                    log(f"Retry {attempt+1}/{CONFIG['retry_attempts']}: BardErrorInfo [{m_err.group(1)}], backoff {delay}s")
+                    time.sleep(delay)
+                    continue
             if (
                 any(err in raw for err in _TRANSIENT_GEMINI_ERRS)
                 and attempt < CONFIG["retry_attempts"] - 1
@@ -578,8 +603,10 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
         lead_flushed = False
         should_retry = False
         gg_dl_urls = []
+        retry_delay = CONFIG["retry_delay_sec"]
         with httpx.Client(transport=transport, timeout=CONFIG["request_timeout_sec"], verify=True) as client:
             try:
+                _wait_upstream_pacing()
                 with client.stream("POST", url, content=body, headers=headers) as resp:
                     resp.raise_for_status()
                     buf = ""
@@ -589,7 +616,13 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
                             import re as _re
                             m = _re.search(r'BardErrorInfo"?,?\s*\[(\d+)', buf)
                             if m:
-                                raise RuntimeError(f"Gemini upstream rejected request: BardErrorInfo [{m.group(1)}]")
+                                code = m.group(1)
+                                if code in _BARD_THROTTLE_CODES and not lead_flushed and attempt < max_attempts - 1:
+                                    retry_delay = 4 * (2 ** attempt)
+                                    log(f"Stream retry {attempt+1}/{max_attempts}: BardErrorInfo [{code}], backoff {retry_delay}s")
+                                    should_retry = True
+                                    break
+                                raise RuntimeError(f"Gemini upstream rejected request: BardErrorInfo [{code}]")
                         while "\n" in buf:
                             line, buf = buf.split("\n", 1)
                             if "googleusercontent.com/" in line:
@@ -651,7 +684,7 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
                         return
                 raise
         if should_retry:
-            time.sleep(CONFIG["retry_delay_sec"])
+            time.sleep(retry_delay)
             continue
         if not lead_flushed and lead_buf:
             yield lead_buf
