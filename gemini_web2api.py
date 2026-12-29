@@ -513,6 +513,31 @@ def _compute_stream_delta(prev_text: str, current_text: str) -> tuple[str, str]:
     return "", prev_text
 
 
+def _extract_non_prefix_continuation(prev_text: str, rewritten_text: str) -> tuple[str, bool]:
+    """Recover dropped text when Gemini Web rewrites an earlier prefix mid-stream.
+
+    Returns (text_to_emit, is_full_replacement).
+    """
+    if not rewritten_text or len(rewritten_text) <= len(prev_text):
+        return "", False
+    if not prev_text:
+        return rewritten_text, False
+    tail_src = prev_text.rstrip()
+    for n in (80, 48, 28, 16):
+        if len(tail_src) < n:
+            continue
+        anchor = tail_src[-n:]
+        idx = rewritten_text.find(anchor)
+        if idx != -1:
+            after = rewritten_text[idx + len(anchor):]
+            return (after, False) if after.strip() else ("", False)
+    # No tail overlap: only emit the rewritten draft if it is substantially longer
+    # than what was already emitted, avoiding near-duplicate rephrasings.
+    if len(rewritten_text) >= len(prev_text) + 80 or len(rewritten_text) >= int(len(prev_text) * 1.25):
+        return rewritten_text, True
+    return "", False
+
+
 _THINK_TAG_RE = re.compile(r"<(think|thought)>(.*?)</\1>\s*", re.DOTALL | re.IGNORECASE)
 
 
@@ -599,6 +624,7 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
     for attempt in range(max_attempts):
         prev_text = ""
         latest_tool_draft = ""
+        latest_non_prefix = ""
         lead_buf = ""
         lead_flushed = False
         should_retry = False
@@ -642,7 +668,11 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
                                                 if isinstance(t, str):
                                                     if "```tool_call" in t and len(t) >= len(latest_tool_draft):
                                                         latest_tool_draft = t
-                                                    delta, prev_text = _compute_stream_delta(prev_text, t)
+                                                    delta, next_prev = _compute_stream_delta(prev_text, t)
+                                                    if not delta and t and prev_text and not prev_text.startswith(t) and not t.startswith(prev_text):
+                                                        if len(t) >= len(latest_non_prefix):
+                                                            latest_non_prefix = t
+                                                    prev_text = next_prev
                                                     if delta:
                                                         delta = clean_gemini_text(
                                                             delta, strip=False,
@@ -688,6 +718,7 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
             continue
         if not lead_flushed and lead_buf:
             yield lead_buf
+        recovered_tool_calls = False
         if latest_tool_draft and latest_tool_draft != prev_text:
             _, emitted_calls = parse_tool_calls(prev_text)
             _, final_calls = parse_tool_calls(latest_tool_draft)
@@ -700,8 +731,24 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
                         f'"arguments": {fn.get("arguments", "{}")}}}\n```'
                     )
                 if recovered:
+                    recovered_tool_calls = True
                     log(f"Recovered {len(recovered)} tool_call(s) from non-prefix stream rewrite")
                     yield "\n\n" + "\n".join(recovered)
+        if not recovered_tool_calls and latest_non_prefix and len(latest_non_prefix) > len(prev_text):
+            cont, is_full = _extract_non_prefix_continuation(prev_text, latest_non_prefix)
+            if cont:
+                cont = clean_gemini_text(
+                    cont, strip=False,
+                    format_elicitations=False,
+                    strip_workspace_err=False,
+                )
+                if cont:
+                    mode = "full rewrite" if is_full else "continuation"
+                    log(
+                        f"Recovered {len(cont)} chars ({mode}) from non-prefix stream rewrite "
+                        f"(prev={len(prev_text)}, cur={len(latest_non_prefix)})"
+                    )
+                    yield ("\n\n" + cont) if is_full else cont
         if gg_dl_urls:
             saved = _download_generated_images(gg_dl_urls)
             if saved:

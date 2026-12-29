@@ -33,6 +33,30 @@ class TestStreamDeltaDedup(unittest.TestCase):
         self.assertEqual(delta, "")
         self.assertEqual(prev, first)
 
+    def test_extract_non_prefix_continuation_uses_tail_anchor(self):
+        prev = "Dùng Hello Interview AI Coding là cách rất tốt để luyện kỹ năng debugging."
+        rewritten = (
+            "**Dùng Hello Interview AI Coding** là cách rất tốt để luyện kỹ năng debugging. "
+            "Bước 1: chọn một bài ngắn. Bước 2: tự tái hiện bug trước."
+        )
+        cont, is_full = gw._extract_non_prefix_continuation(prev, rewritten)
+        self.assertFalse(is_full)
+        self.assertEqual(cont, " Bước 1: chọn một bài ngắn. Bước 2: tự tái hiện bug trước.")
+
+    def test_extract_non_prefix_continuation_emits_full_when_much_longer(self):
+        prev = "Dùng Hello Interview AI Coding để luyện."
+        rewritten = "Hướng dẫn chi tiết hoàn toàn mới: " + ("chi tiết " * 30)
+        cont, is_full = gw._extract_non_prefix_continuation(prev, rewritten)
+        self.assertTrue(is_full)
+        self.assertEqual(cont, rewritten)
+
+    def test_extract_non_prefix_continuation_ignores_small_rephrase(self):
+        prev = "A" * 100
+        rewritten = "B" * 110
+        cont, is_full = gw._extract_non_prefix_continuation(prev, rewritten)
+        self.assertFalse(is_full)
+        self.assertEqual(cont, "")
+
 
 class TestThinkingSplitting(unittest.TestCase):
     def test_split_thinking_blocks_non_streaming(self):
