@@ -57,6 +57,35 @@ class TestStreamDeltaDedup(unittest.TestCase):
         self.assertFalse(is_full)
         self.assertEqual(cont, "")
 
+    def test_extract_non_prefix_continuation_no_duplicate_on_broken_url(self):
+        prev = (
+            "Có, nhưng không có nền tảng nào đóng gói sẵn 100%.\n"
+            "IDE / review workflow ([Cursor](https://leaddev.com/ai), [CodeRabbit](https://dev.to/del"
+        )
+        rewritten = (
+            "Có, nhưng không có nền tảng nào đóng gói sẵn 100%.\n"
+            "IDE / review workflow ([Cursor](https://leaddev.com/ai), [CodeRabbit](https://dev.to/del_rosario/top-10))\n"
+            "Debugging, Delivery\n"
+            "Phần tiếp theo của câu trả lời."
+        )
+        cont, is_full = gw._extract_non_prefix_continuation(prev, rewritten)
+        self.assertFalse(is_full)
+        self.assertNotIn("Có, nhưng không có nền tảng nào", cont)
+        self.assertIn("Debugging, Delivery", cont)
+        self.assertIn("Phần tiếp theo của câu trả lời.", cont)
+
+    def test_extract_non_prefix_continuation_blocks_full_rewrite_on_common_prefix(self):
+        prev = "Mở bài dài hơn 40 ký tự để kiểm tra common prefix guard khi bị rewrite.\nDòng giữa cũ."
+        rewritten = (
+            "Mở bài dài hơn 40 ký tự để kiểm tra common prefix guard khi bị rewrite.\n"
+            "Dòng giữa đã được Gemini chỉnh sửa khác hẳn.\n"
+            + ("Đoạn kết mới rất dài để vượt qua ngưỡng 1.25x. " * 4)
+        )
+        cont, is_full = gw._extract_non_prefix_continuation(prev, rewritten)
+        self.assertFalse(is_full)
+        self.assertNotIn("Mở bài dài hơn 40 ký tự", cont)
+        self.assertIn("Đoạn kết mới rất dài", cont)
+
 
 class TestThinkingSplitting(unittest.TestCase):
     def test_split_thinking_blocks_non_streaming(self):

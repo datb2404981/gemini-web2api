@@ -513,6 +513,14 @@ def _compute_stream_delta(prev_text: str, current_text: str) -> tuple[str, str]:
     return "", prev_text
 
 
+def _longest_common_prefix_len(a: str, b: str) -> int:
+    limit = min(len(a), len(b))
+    i = 0
+    while i < limit and a[i] == b[i]:
+        i += 1
+    return i
+
+
 def _extract_non_prefix_continuation(prev_text: str, rewritten_text: str) -> tuple[str, bool]:
     """Recover dropped text when Gemini Web rewrites an earlier prefix mid-stream.
 
@@ -522,6 +530,8 @@ def _extract_non_prefix_continuation(prev_text: str, rewritten_text: str) -> tup
         return "", False
     if not prev_text:
         return rewritten_text, False
+
+    # 1) Exact tail-anchor match: resume cleanly with zero duplication.
     tail_src = prev_text.rstrip()
     for n in (80, 48, 28, 16):
         if len(tail_src) < n:
@@ -531,8 +541,33 @@ def _extract_non_prefix_continuation(prev_text: str, rewritten_text: str) -> tup
         if idx != -1:
             after = rewritten_text[idx + len(anchor):]
             return (after, False) if after.strip() else ("", False)
-    # No tail overlap: only emit the rewritten draft if it is substantially longer
-    # than what was already emitted, avoiding near-duplicate rephrasings.
+
+    # 2) In-place edit / broken URL on the last line: match the start of the
+    #    last incomplete line so we jump straight past that line without
+    #    re-emitting the entire earlier response.
+    lines = prev_text.split("\n")
+    last_line = lines[-1].strip()
+    if len(last_line) >= 16:
+        line_prefix = last_line[:min(len(last_line), 40)]
+        idx = rewritten_text.find(line_prefix)
+        if idx != -1:
+            line_end = rewritten_text.find("\n", idx)
+            if line_end != -1:
+                after = rewritten_text[line_end:]
+                return (after, False) if after.strip() else ("", False)
+
+    # 3) Common-prefix guard: if rewritten_text still shares the opening with
+    #    prev_text, NEVER emit a full rewrite (that duplicates everything).
+    #    Resume at the next newline near len(prev_text).
+    lcp = _longest_common_prefix_len(prev_text, rewritten_text)
+    if lcp >= min(len(prev_text), 40) or lcp >= int(len(prev_text) * 0.5):
+        next_nl = rewritten_text.find("\n", max(0, len(prev_text) - 10))
+        resume = next_nl if next_nl != -1 else len(prev_text)
+        after = rewritten_text[resume:]
+        return (after, False) if after.strip() else ("", False)
+
+    # 4) Completely different draft (no tail, line, or prefix match): only emit
+    #    if substantially longer than what was already emitted.
     if len(rewritten_text) >= len(prev_text) + 80 or len(rewritten_text) >= int(len(prev_text) * 1.25):
         return rewritten_text, True
     return "", False
