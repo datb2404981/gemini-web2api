@@ -256,6 +256,11 @@ def load_cookie() -> tuple:
             data = json.loads(content)
             cookie_str = data.get("cookie", "")
             sapisid = data.get("sapisid", "")
+            # Prefer fresh xsrf_token / gemini_bl synced into the auth file over stale config.json values.
+            if data.get("xsrf_token"):
+                CONFIG["xsrf_token"] = data["xsrf_token"]
+            if data.get("gemini_bl"):
+                CONFIG["gemini_bl"] = data["gemini_bl"]
         else:
             cookie_str = content
             pairs = dict(p.split("=", 1) for p in cookie_str.split("; ") if "=" in p)
@@ -415,6 +420,7 @@ def gemini_stream_generate(prompt: str, model_id: int, think_mode: int, file_ref
     inner[68] = 1
     inner[79] = model_id
 
+    cookie_str, sapisid = load_cookie()
     outer = [None, json.dumps(inner)]
     params = {"f.req": json.dumps(outer)}
     if CONFIG.get("xsrf_token"):
@@ -436,8 +442,6 @@ def gemini_stream_generate(prompt: str, model_id: int, think_mode: int, file_ref
     }
     if prefix:
         headers["X-Goog-AuthUser"] = str(CONFIG["auth_user"])
-
-    cookie_str, sapisid = load_cookie()
     if cookie_str:
         headers["Cookie"] = cookie_str
     if sapisid:
@@ -617,6 +621,7 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
     inner[68] = 1
     inner[79] = model_id
 
+    cookie_str, sapisid = load_cookie()
     outer = [None, json.dumps(inner)]
     params = {"f.req": json.dumps(outer)}
     if CONFIG.get("xsrf_token"):
@@ -638,7 +643,6 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
     }
     if prefix:
         headers["X-Goog-AuthUser"] = str(CONFIG["auth_user"])
-    cookie_str, sapisid = load_cookie()
     if cookie_str:
         headers["Cookie"] = cookie_str
     if sapisid:
