@@ -1494,7 +1494,9 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
             f"<orchestrator_note>\n"
             f"Active tools: {names_preview}.\n"
             "If an action from the list helps answer the request, output only the ```tool_call JSON block(s) first. "
-            "If no action is needed (or after <tool_output> already contains the result), answer the user directly and concisely.\n"
+            "If no action is needed (or after <tool_output> already contains the result), answer the user directly and concisely. "
+            'When a <tool_output> says "Async agent launched successfully", the Agent tool IS working in the background — '
+            "do NOT claim Agent is unavailable or failed; briefly confirm it is running and wait for its result.\n"
             "</orchestrator_note>"
         )
     if is_img_turn:
