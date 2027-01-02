@@ -59,6 +59,16 @@ class TestPerfAndReliability(unittest.TestCase):
         self.assertIsNotNone(gw._BL_RE.search("boq_gemini-web-uiserver_20261218.13_p0"))
         self.assertIsNotNone(gw._BL_RE.search("boq_assistant-bard-web-server_20260716.08_p0"))
 
+    def test_is_transient_gemini_error_matches_all_variants(self):
+        for msg in (
+            "I seem to be encountering an error. Can I try something else for you?",
+            "I'm having a hard time fulfilling your request. Can I help you with something else instead?",
+            "I encountered an error doing what you asked. Could you try again?",
+            "Something went wrong. Please try again.",
+        ):
+            self.assertTrue(gw._is_transient_gemini_error(msg), msg)
+        self.assertFalse(gw._is_transient_gemini_error("Here is how to fix the error in your code and try again later."))
+
 
 if __name__ == "__main__":
     unittest.main()

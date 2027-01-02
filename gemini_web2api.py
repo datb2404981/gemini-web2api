@@ -102,6 +102,11 @@ _HTTP_CLIENT_LOCK = threading.Lock()
 _HTTP_CLIENT_STATE = {"client": None, "proxy": None, "timeout": None}
 
 
+class _NoOpCookies(httpx.Cookies if HAS_HTTPX else object):
+    def extract_cookies(self, response):
+        return
+
+
 def _get_http_client():
     """Return a shared thread-safe keep-alive httpx.Client."""
     if not HAS_HTTPX:
@@ -120,6 +125,7 @@ def _get_http_client():
                 proxy=proxy,
                 timeout=timeout,
                 verify=True,
+                cookies=_NoOpCookies(),
                 limits=httpx.Limits(max_keepalive_connections=20, max_connections=40, keepalive_expiry=60),
             )
             _HTTP_CLIENT_STATE["proxy"] = proxy
@@ -462,7 +468,19 @@ _TRANSIENT_GEMINI_ERR = "I seem to be encountering an error. Can I try something
 _TRANSIENT_GEMINI_ERRS = (
     _TRANSIENT_GEMINI_ERR,
     "I'm having a hard time fulfilling your request. Can I help you with something else instead?",
+    "I encountered an error doing what you asked. Could you try again?",
+    "Something went wrong. Please try again.",
 )
+_TRANSIENT_ERR_RE = re.compile(r"^I encountered an error\b.*\btry again\??$", re.IGNORECASE)
+
+
+def _is_transient_gemini_error(text: str) -> bool:
+    s = (text or "").strip()
+    if not s:
+        return False
+    if any(err in s for err in _TRANSIENT_GEMINI_ERRS):
+        return True
+    return len(s) <= 120 and bool(_TRANSIENT_ERR_RE.match(s))
 
 _UPSTREAM_PACE_LOCK = threading.Lock()
 _UPSTREAM_LAST_CALL_TS = 0.0
@@ -682,8 +700,9 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
                                                     else:
                                                         lead_buf += delta
                                                         stripped = lead_buf.lstrip()
-                                                        if any(err in lead_buf for err in _TRANSIENT_GEMINI_ERRS) and attempt < max_attempts - 1:
-                                                            log(f"Stream retry {attempt+1}/{max_attempts}: Gemini transient error message")
+                                                        if _is_transient_gemini_error(lead_buf) and attempt < max_attempts - 1:
+                                                            retry_delay = 2 * (attempt + 1)
+                                                            log(f"Stream retry {attempt+1}/{max_attempts}: Gemini transient error message (backoff {retry_delay}s)")
                                                             should_retry = True
                                                             break
                                                         if not any(err.startswith(stripped) for err in _TRANSIENT_GEMINI_ERRS) or len(stripped) > max_err_len:
@@ -723,6 +742,11 @@ def gemini_stream_generate_iter(prompt: str, model_id: int, think_mode: int, fil
             continue
 
         if not lead_flushed and lead_buf:
+            if _is_transient_gemini_error(lead_buf) and attempt < max_attempts - 1:
+                retry_delay = 2 * (attempt + 1)
+                log(f"Stream retry {attempt+1}/{max_attempts}: Gemini transient error on flush (backoff {retry_delay}s)")
+                time.sleep(retry_delay)
+                continue
             yield lead_buf
 
         recovered_tool_calls = False
