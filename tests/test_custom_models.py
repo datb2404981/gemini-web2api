@@ -2,16 +2,16 @@ import importlib.util
 import pathlib
 import unittest
 
-from gemini_web2api.gemini import clean_text
-from gemini_web2api.models import resolve_model
-from gemini_web2api.tools import parse_tool_calls as modular_parse_tool_calls
-
 _SPEC = importlib.util.spec_from_file_location(
     "gemini_web2api_standalone",
     str(pathlib.Path(__file__).resolve().parent.parent / "gemini_web2api.py"),
 )
 _GW = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_GW)
+
+clean_text = _GW.clean_gemini_text
+resolve_model = lambda model_name, reasoning_effort=None: (*_GW.GeminiHandler._resolve_model(_GW.GeminiHandler, model_name, reasoning_effort), None)
+modular_parse_tool_calls = _GW.parse_tool_calls
 
 
 class CustomModelAndEffortTests(unittest.TestCase):
